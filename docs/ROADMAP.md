@@ -40,12 +40,16 @@
 - [x] Branding standardized to **Sentinel AI**; unused ALPR endpoints (`/api/plates`, `PLATES_LOG`, `easyocr`) removed.
 - [x] Verification gates: 37/37 pytest passing (80% combined coverage on `config`/`database`/`app`), `ruff` 0 errors, `bandit` 0 issues, ECC `security-reviewer` & `python-reviewer` findings remediated.
 
-### Phase 2 — Backend & AI Engine Modernization (PENDING APPROVAL)
-- [ ] Modularize `ai_engine.py` into `sentinel/` package (`camera.py`, `recorder.py`, `detector.py`, `notifier.py`, `health.py`, `stream.py`, `demo.py`).
-- [ ] Real backend-controlled camera activation/deactivation API (`/api/cameras`, `PATCH /api/cameras/<id>/state`), live connection monitoring, and auto-reconnection.
-- [ ] Recording integrity: dynamic FPS, cached codec probe, graceful shutdown, configurable disk quota & retention janitor.
-- [ ] Real-time Server-Sent Events (`/api/events` SSE) replacing 4s polling.
-- [ ] Event snapshots, alert-to-clip linking, search/filter/pagination APIs, RBAC (`admin`/`operator`/`viewer`), ROI & privacy zones, system health metrics (CPU/RAM/disk/FPS), optional Telegram/ntfy connectors, and clearly labeled Demo Mode.
+### Phase 2 — Backend & AI Engine Modernization (COMPLETED)
+- [x] Modularized `ai_engine.py` into `sentinel/` package (`events.py`, `storage.py`, `notifier.py`, `recorder.py`, `detector.py`, `camera.py`, `health.py`, `launcher.py`) plus single-command `run.py` launcher with deterministic graceful shutdown.
+- [x] Verified Pillow `CVE-2026-137940` via `pip-audit` & authoritative advisory (affects `< 13.1.0` `ImageMath` on mode-`I` TIFF; `13.1.0` not yet published on PyPI; Sentinel AI never imports `ImageMath` and rejects TIFFs); installed and verified `ultralytics`, `torch`, `torchvision`, `psutil` inside `.venv` with 0 new CVEs.
+- [x] Real backend-controlled camera activation/deactivation API (`/api/cameras`, `PATCH /api/cameras/<name>/state`), live connection monitoring, RTSP credential redaction, and exponential-backoff auto-reconnection.
+- [x] Recording integrity: startup-cached codec probe with negative-TTL, dynamic measured FPS, non-blocking lock-free writer release/indexing, graceful shutdown, configurable disk quota & retention janitor (`POST /api/storage/retention/run` + `RetentionScheduler` with active-recording protection).
+- [x] Real-time Server-Sent Events (`/api/events` SSE) and active video streams (`/api/stream/<cam>`, `/footage/stream/<id>`) with continuous session revocation verification on logout.
+- [x] Event snapshots (`/api/alerts/<id>/snapshot`), alert-to-clip linking, search/filter/pagination APIs (`/api/alerts`, `/api/footage`), engine heartbeat & system health telemetry (`/api/system/health`), bounded notification queue with optional free-tier ntfy/Telegram HTTPS connectors, and fail-closed biometric registry invalidation.
+- [x] Verified actual `yolov8s.pt` capabilities (80 COCO classes; `person`, vehicles, `knife`/`scissors`/`baseball bat` supported; firearms/fire explicitly reported `false` without custom `weapons.pt`) and benchmarked CPU inference (`~457 ms`, `2.2 FPS` at `imgsz=640`).
+- [x] Verification gates: 56/56 pytest passing, `ruff` 0 errors, `bandit` 0 issues, ECC `security-reviewer` & `python-reviewer` findings remediated; physical webcam test labeled pending manual hardware verification (no webcam present in sandbox/host).
+- Note: RBAC (`admin`/`operator`/`viewer`), ROI & privacy zones, and Demo Mode remain scoped to Phase 4 (Feature Development) alongside the React console.
 
 ### Phase 3 & 4 — React + Vite + TypeScript Redesign & Full Feature Console (PENDING APPROVAL)
 - [ ] Establish Hallmark design system (matte graphite dark-first + optional light mode, WCAG 2.2 AA verified tokens, zero slop).

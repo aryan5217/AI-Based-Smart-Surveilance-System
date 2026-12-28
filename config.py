@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import math
 import os
 import secrets
 import urllib.parse
@@ -74,11 +76,23 @@ def _env_int(
     return parsed
 
 
-def _env_float(name: str, default: float) -> float:
+def _env_float(
+    name: str,
+    default: float,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
     try:
-        return float(_env(name, str(default)))
+        parsed = float(_env(name, str(default)))
+        if not math.isfinite(parsed):
+            parsed = default
     except ValueError:
-        return default
+        parsed = default
+    if minimum is not None:
+        parsed = max(minimum, parsed)
+    if maximum is not None:
+        parsed = min(maximum, parsed)
+    return parsed
 
 
 def _env_path(name: str, default: str) -> str:
@@ -106,6 +120,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = _env_path("DATA_DIR", os.path.join(BASE_DIR, "data"))
 DB_PATH = _env_path("DB_PATH", os.path.join(DATA_DIR, "surveillance.db"))
 FOOTAGE_DIR = _env_path("FOOTAGE_DIR", os.path.join(DATA_DIR, "footage"))
+SNAPSHOTS_DIR = _env_path("SNAPSHOTS_DIR", os.path.join(DATA_DIR, "snapshots"))
 FACES_DIR = _env_path("FACES_DIR", os.path.join(DATA_DIR, "known_faces"))
 LOG_DIR = _env_path("LOG_DIR", os.path.join(DATA_DIR, "logs"))
 AUDIT_LOG_PATH = _env_path("AUDIT_LOG_PATH", os.path.join(LOG_DIR, "sentinel_audit.log"))
@@ -120,14 +135,63 @@ WEAPONS_MODEL = _env_path("WEAPONS_MODEL", os.path.join(BASE_DIR, "weapons.pt"))
 WEAPONS_MODEL_SHA256 = _env("WEAPONS_MODEL_SHA256", "")
 
 
+def redact_camera_source(source: object) -> str:
+    """Strip embedded user:pass@ credentials from RTSP/HTTP camera URLs."""
+    raw = str(source if source is not None else "").strip()
+    if "://" not in raw:
+        return raw
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.username is None and parsed.password is None:
+            return raw
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        return urllib.parse.urlunparse(
+            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        )
+    except ValueError:
+        return "[redacted-url]"
+
+
+def _load_cameras() -> list[dict[str, object]]:
+    raw_json = _env("CAMERAS_JSON", "")
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list) and parsed:
+                cams: list[dict[str, object]] = []
+                seen_names: set[str] = set()
+                for idx, item in enumerate(parsed):
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or f"CAM-{idx + 1:02d}").strip()
+                    if not name or name in seen_names:
+                        continue
+                    seen_names.add(name)
+                    cams.append(
+                        {
+                            "id": _camera_source(item.get("id", item.get("source", idx))),
+                            "name": name,
+                            "type": str(item.get("type", "webcam")).strip() or "webcam",
+                        }
+                    )
+                if cams:
+                    return cams
+        except ValueError:
+            pass
+    return [
+        {
+            "id": _camera_source(os.getenv("CAMERA_SOURCE", os.getenv("CAMERA_ID", "1"))),
+            "name": _env("CAMERA_NAME", "CAM-01 Main Entrance"),
+            "type": _env("CAMERA_TYPE", "webcam"),
+        }
+    ]
+
+
 # Camera settings
-CAMERAS = [
-    {
-        "id": _camera_source(os.getenv("CAMERA_SOURCE", os.getenv("CAMERA_ID", "1"))),
-        "name": _env("CAMERA_NAME", "CAM-01 Main Entrance"),
-        "type": _env("CAMERA_TYPE", "webcam"),
-    }
-]
+CAMERAS = _load_cameras()
 
 FRAME_WIDTH = _env_int("FRAME_WIDTH", 1280, minimum=160)
 FRAME_HEIGHT = _env_int("FRAME_HEIGHT", 720, minimum=120)
@@ -241,12 +305,16 @@ NIGHT_MODE_AUTO = _env_bool("NIGHT_MODE_AUTO", True)
 NIGHT_BRIGHTNESS_THRESH = _env_int("NIGHT_BRIGHTNESS_THRESH", 60, minimum=0)
 
 
-# Recording
+# Recording & storage retention
 RECORD_ON_DETECTION = _env_bool("RECORD_ON_DETECTION", True)
 CONTINUOUS_RECORDING = _env_bool("CONTINUOUS_RECORDING", True)
 RECORD_SEGMENT_SECONDS = _env_int("RECORD_SEGMENT_SECONDS", 120, minimum=10)
 RECORD_SECONDS_BEFORE = _env_int("RECORD_SECONDS_BEFORE", 3, minimum=0)
 RECORD_SECONDS_AFTER = _env_int("RECORD_SECONDS_AFTER", 5, minimum=1)
+FOOTAGE_RETENTION_DAYS = _env_int("FOOTAGE_RETENTION_DAYS", 7, minimum=1, maximum=3650)
+MAX_FOOTAGE_DISK_GB = _env_float("MAX_FOOTAGE_DISK_GB", 10.0, minimum=0.05, maximum=100000.0)
+SNAPSHOT_RETENTION_DAYS = _env_int("SNAPSHOT_RETENTION_DAYS", 14, minimum=1, maximum=3650)
+RETENTION_CHECK_INTERVAL_SEC = _env_int("RETENTION_CHECK_INTERVAL_SEC", 300, minimum=10)
 VIDEO_CODEC = _env("VIDEO_CODEC", "avc1")
 VIDEO_EXT = _env("VIDEO_EXT", ".mp4")
 VIDEO_CODEC_FALLBACKS = [
@@ -259,7 +327,8 @@ VIDEO_CODEC_FALLBACKS = [
 ]
 
 
-# Email alerts. Keep disabled unless real credentials are supplied through env vars.
+# Notifications (bounded worker queue; external connectors disabled by default)
+NOTIFICATION_QUEUE_SIZE = _env_int("NOTIFICATION_QUEUE_SIZE", 64, minimum=4)
 EMAIL_ENABLED = _env_bool("EMAIL_ENABLED", False)
 EMAIL_SENDER = _env("EMAIL_SENDER", "")
 EMAIL_PASSWORD = _env("EMAIL_PASSWORD", "")
@@ -268,6 +337,23 @@ EMAIL_SMTP_HOST = _env("EMAIL_SMTP_HOST", "smtp.gmail.com")
 EMAIL_SMTP_PORT = _env_int("EMAIL_SMTP_PORT", 587, minimum=1, maximum=65535)
 EMAIL_SMTP_TIMEOUT_SEC = _env_int("EMAIL_SMTP_TIMEOUT_SEC", 15, minimum=1)
 EMAIL_ATTACH_SNAPSHOT = _env_bool("EMAIL_ATTACH_SNAPSHOT", False)
+
+# Optional free-tier push connectors (disabled by default)
+NTFY_ENABLED = _env_bool("NTFY_ENABLED", False)
+NTFY_URL = _env("NTFY_URL", "https://ntfy.sh")
+NTFY_TOPIC = _env("NTFY_TOPIC", "")
+TELEGRAM_ENABLED = _env_bool("TELEGRAM_ENABLED", False)
+TELEGRAM_BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = _env("TELEGRAM_CHAT_ID", "")
+
+
+# Health, SSE & real-time session checks
+ENGINE_HEARTBEAT_INTERVAL_SEC = _env_int("ENGINE_HEARTBEAT_INTERVAL_SEC", 5, minimum=1)
+ENGINE_HEARTBEAT_STALE_SEC = _env_int("ENGINE_HEARTBEAT_STALE_SEC", 20, minimum=5)
+SSE_KEEPALIVE_SEC = _env_float("SSE_KEEPALIVE_SEC", 15.0, minimum=0.2, maximum=120.0)
+STREAM_SESSION_CHECK_INTERVAL_SEC = _env_float(
+    "STREAM_SESSION_CHECK_INTERVAL_SEC", 0.25, minimum=0.05, maximum=2.0
+)
 
 
 # Sound alarm
@@ -304,7 +390,8 @@ def _load_or_create_local_secret(data_dir: str) -> str:
     secret_file = os.path.join(data_dir, ".secret_key")
     try:
         if os.path.isfile(secret_file):
-            existing = open(secret_file, "r", encoding="utf-8").read().strip()
+            with open(secret_file, "r", encoding="utf-8") as fh:
+                existing = fh.read().strip()
             if len(existing) >= 32:
                 return existing
         os.makedirs(data_dir, exist_ok=True)

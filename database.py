@@ -92,6 +92,18 @@ def _limit(value: Any, default: int) -> int:
     return max(1, min(parsed, getattr(config, "MAX_API_LIMIT", 500)))
 
 
+def _safe_offset(value: Any) -> int:
+    try:
+        parsed = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(parsed, 1_000_000))
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def init_db() -> None:
     """Create all required tables and indexes if they do not exist."""
     with db_connection() as conn:
@@ -106,17 +118,62 @@ def init_db() -> None:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS alerts (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                camera_name  TEXT    NOT NULL,
-                label        TEXT    NOT NULL,
-                confidence   REAL    DEFAULT 0,
-                alert_type   TEXT    NOT NULL,
-                severity     TEXT    NOT NULL,
-                person_name  TEXT,
-                plate_text   TEXT,
-                footage_path TEXT,
-                timestamp    TEXT    NOT NULL,
-                acknowledged INTEGER DEFAULT 0
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                camera_name   TEXT    NOT NULL,
+                label         TEXT    NOT NULL,
+                confidence    REAL    DEFAULT 0,
+                alert_type    TEXT    NOT NULL,
+                severity      TEXT    NOT NULL,
+                person_name   TEXT,
+                plate_text    TEXT,
+                footage_path  TEXT,
+                snapshot_path TEXT,
+                footage_id    INTEGER,
+                timestamp     TEXT    NOT NULL,
+                acknowledged  INTEGER DEFAULT 0
+            )
+            """
+        )
+
+        # Safe additive column migrations for pre-existing databases
+        existing_alert_cols = {
+            row["name"] for row in cur.execute("PRAGMA table_info(alerts)").fetchall()
+        }
+        if "snapshot_path" not in existing_alert_cols:
+            cur.execute("ALTER TABLE alerts ADD COLUMN snapshot_path TEXT")
+        if "footage_id" not in existing_alert_cols:
+            cur.execute("ALTER TABLE alerts ADD COLUMN footage_id INTEGER")
+
+        # Cameras registry (persisted backend enable/disable + live telemetry)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cameras (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                name          TEXT    NOT NULL UNIQUE,
+                source        TEXT    NOT NULL,
+                camera_type   TEXT    DEFAULT 'webcam',
+                enabled       INTEGER DEFAULT 1,
+                status        TEXT    DEFAULT 'offline',
+                fps           REAL    DEFAULT 0,
+                ai_fps        REAL    DEFAULT 0,
+                last_frame_at TEXT,
+                last_error    TEXT,
+                updated_at    TEXT    NOT NULL
+            )
+            """
+        )
+
+        # Engine / component heartbeat table
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS system_heartbeat (
+                component   TEXT PRIMARY KEY,
+                status      TEXT NOT NULL,
+                pid         INTEGER,
+                fps         REAL DEFAULT 0,
+                ai_fps      REAL DEFAULT 0,
+                models_json TEXT,
+                updated_at  TEXT NOT NULL
             )
             """
         )
@@ -310,6 +367,8 @@ def insert_alert(
     person_name: str | None = None,
     plate_text: str | None = None,
     footage_path: str | None = None,
+    snapshot_path: str | None = None,
+    footage_id: int | None = None,
 ) -> int:
     try:
         parsed_conf = float(confidence)
@@ -338,18 +397,24 @@ def insert_alert(
         else None
     )
     clean_footage = (
-        footage_path.strip()[:260]
+        os.path.basename(footage_path.strip())[:260]
         if isinstance(footage_path, str) and footage_path.strip()
         else None
     )
+    clean_snapshot = (
+        os.path.basename(snapshot_path.strip())[:200]
+        if isinstance(snapshot_path, str) and snapshot_path.strip()
+        else None
+    )
+    clean_footage_id = int(footage_id) if footage_id is not None else None
 
     with db_connection() as conn:
         cur = conn.execute(
             """
             INSERT INTO alerts
               (camera_name, label, confidence, alert_type, severity,
-               person_name, plate_text, footage_path, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               person_name, plate_text, footage_path, snapshot_path, footage_id, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 (camera_name or "CAM-01").strip()[:120],
@@ -360,6 +425,8 @@ def insert_alert(
                 clean_person,
                 clean_plate,
                 clean_footage,
+                clean_snapshot,
+                clean_footage_id,
                 _fmt_dt(_local_now()),
             ),
         )
@@ -395,27 +462,117 @@ def get_alerts(
     severity: str | None = None,
     unacknowledged_only: bool = False,
 ) -> list[dict[str, Any]]:
-    limit = _limit(limit, 100)
-    query = "SELECT * FROM alerts"
-    conditions: list[str] = []
-    params: list[Any] = []
-    if severity:
-        norm_sev = severity.strip().upper()
-        if norm_sev in config.VALID_SEVERITIES:
-            conditions.append("severity = ?")
-            params.append(norm_sev)
-        else:
-            return []
-    if unacknowledged_only:
-        conditions.append("acknowledged = 0")
-    if conditions:
-        query += " WHERE " + " AND ".join(conditions)
-    query += " ORDER BY id DESC LIMIT ?"
-    params.append(limit)
+    rows, _total = query_alerts(
+        limit=limit,
+        offset=0,
+        severity=severity,
+        unacknowledged_only=unacknowledged_only,
+    )
+    return rows
 
+
+def query_alerts(
+    limit: int = 100,
+    offset: int = 0,
+    severity: str | None = None,
+    unacknowledged_only: bool = False,
+    search: str | None = None,
+    camera_name: str | None = None,
+    alert_type: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    limit = _limit(limit, 100)
+    safe_offset = _safe_offset(offset)
+
+    norm_sev: str | None = None
+    if severity and severity.strip():
+        norm_sev = severity.strip().upper()
+        if norm_sev not in config.VALID_SEVERITIES:
+            return [], 0
+
+    norm_type: str | None = None
+    if alert_type and alert_type.strip():
+        norm_type = alert_type.strip().lower()
+        if norm_type not in config.VALID_ALERT_TYPES:
+            return [], 0
+
+    cam_filter = camera_name.strip() if (camera_name and camera_name.strip()) else None
+    from_filter = date_from.strip() if (date_from and date_from.strip()) else None
+    to_filter: str | None = None
+    if date_to and date_to.strip():
+        to_val = date_to.strip()
+        to_filter = f"{to_val} 23:59:59" if len(to_val) == 10 else to_val
+    search_filter = (
+        f"%{_escape_like(search.strip())}%" if (search and search.strip()) else None
+    )
+    unacked_flag = 1 if unacknowledged_only else 0
+
+    filter_params = (
+        norm_sev,
+        norm_sev,
+        unacked_flag,
+        cam_filter,
+        cam_filter,
+        norm_type,
+        norm_type,
+        from_filter,
+        from_filter,
+        to_filter,
+        to_filter,
+        search_filter,
+        search_filter,
+        search_filter,
+        search_filter,
+    )
     with db_connection() as conn:
-        rows = conn.execute(query, params).fetchall()
-    return [dict(r) for r in rows]
+        total = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) FROM alerts
+                WHERE (? IS NULL OR severity = ?)
+                  AND (? = 0 OR acknowledged = 0)
+                  AND (? IS NULL OR camera_name = ?)
+                  AND (? IS NULL OR alert_type = ?)
+                  AND (? IS NULL OR timestamp >= ?)
+                  AND (? IS NULL OR timestamp <= ?)
+                  AND (
+                      ? IS NULL
+                      OR label LIKE ? ESCAPE '\\' COLLATE NOCASE
+                      OR camera_name LIKE ? ESCAPE '\\' COLLATE NOCASE
+                      OR COALESCE(person_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
+                  )
+                """,
+                filter_params,
+            ).fetchone()[0]
+        )
+        rows = conn.execute(
+            """
+            SELECT * FROM alerts
+            WHERE (? IS NULL OR severity = ?)
+              AND (? = 0 OR acknowledged = 0)
+              AND (? IS NULL OR camera_name = ?)
+              AND (? IS NULL OR alert_type = ?)
+              AND (? IS NULL OR timestamp >= ?)
+              AND (? IS NULL OR timestamp <= ?)
+              AND (
+                  ? IS NULL
+                  OR label LIKE ? ESCAPE '\\' COLLATE NOCASE
+                  OR camera_name LIKE ? ESCAPE '\\' COLLATE NOCASE
+                  OR COALESCE(person_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
+              )
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*filter_params, limit, safe_offset),
+        ).fetchall()
+    return [dict(r) for r in rows], total
+
+
+def get_alert_by_id(alert_id: int) -> dict[str, Any] | None:
+    with db_connection() as conn:
+        row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+    return dict(row) if row else None
 
 
 def get_stats() -> dict[str, Any]:
@@ -682,12 +839,88 @@ def index_footage(
 
 
 def get_footage_list(limit: int = 30) -> list[dict[str, Any]]:
-    limit = _limit(limit, 30)
+    rows, _total = query_footage(limit=limit, offset=0)
+    return rows
+
+
+def get_all_footage_index() -> list[dict[str, Any]]:
+    """Return id and filepath for all indexed footage rows (used by retention sweeps)."""
     with db_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM footage ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        rows = conn.execute("SELECT id, filepath FROM footage ORDER BY id ASC").fetchall()
     return [dict(r) for r in rows]
+
+
+def query_footage(
+    limit: int = 30,
+    offset: int = 0,
+    camera_name: str | None = None,
+    trigger: str | None = None,
+    search: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    limit = _limit(limit, 30)
+    safe_offset = _safe_offset(offset)
+    cam_filter = camera_name.strip() if (camera_name and camera_name.strip()) else None
+    trig_filter = trigger.strip() if (trigger and trigger.strip()) else None
+    from_filter = date_from.strip() if (date_from and date_from.strip()) else None
+    to_filter: str | None = None
+    if date_to and date_to.strip():
+        to_val = date_to.strip()
+        to_filter = f"{to_val} 23:59:59" if len(to_val) == 10 else to_val
+    search_filter = (
+        f"%{_escape_like(search.strip())}%" if (search and search.strip()) else None
+    )
+
+    filter_params = (
+        cam_filter,
+        cam_filter,
+        trig_filter,
+        trig_filter,
+        from_filter,
+        from_filter,
+        to_filter,
+        to_filter,
+        search_filter,
+        search_filter,
+        search_filter,
+    )
+    with db_connection() as conn:
+        total = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) FROM footage
+                WHERE (? IS NULL OR camera_name = ?)
+                  AND (? IS NULL OR LOWER(trigger) = LOWER(?))
+                  AND (? IS NULL OR started_at >= ?)
+                  AND (? IS NULL OR started_at <= ?)
+                  AND (
+                      ? IS NULL
+                      OR COALESCE(camera_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
+                      OR COALESCE(trigger, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
+                  )
+                """,
+                filter_params,
+            ).fetchone()[0]
+        )
+        rows = conn.execute(
+            """
+            SELECT * FROM footage
+            WHERE (? IS NULL OR camera_name = ?)
+              AND (? IS NULL OR LOWER(trigger) = LOWER(?))
+              AND (? IS NULL OR started_at >= ?)
+              AND (? IS NULL OR started_at <= ?)
+              AND (
+                  ? IS NULL
+                  OR COALESCE(camera_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
+                  OR COALESCE(trigger, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
+              )
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*filter_params, limit, safe_offset),
+        ).fetchall()
+    return [dict(r) for r in rows], total
 
 
 def get_footage_by_id(footage_id: int) -> dict[str, Any] | None:
@@ -700,3 +933,125 @@ def delete_footage(footage_id: int) -> bool:
     with db_connection() as conn:
         cur = conn.execute("DELETE FROM footage WHERE id = ?", (footage_id,))
         return cur.rowcount > 0
+
+
+# ── CAMERAS & ENGINE HEARTBEATS ──────────────────────────────
+
+def sync_configured_cameras(cameras_cfg: list[dict[str, Any]]) -> None:
+    now_str = _fmt_dt(_local_now())
+    with db_connection() as conn:
+        for cam in cameras_cfg:
+            name = str(cam.get("name") or "").strip()
+            if not name:
+                continue
+            source = config.redact_camera_source(cam.get("id", "0"))
+            cam_type = str(cam.get("type", "webcam"))
+            conn.execute(
+                """
+                INSERT INTO cameras (name, source, camera_type, enabled, status, updated_at)
+                VALUES (?, ?, ?, 1, 'offline', ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    source = excluded.source,
+                    camera_type = excluded.camera_type,
+                    updated_at = excluded.updated_at
+                """,
+                (name, source, cam_type, now_str),
+            )
+
+
+def get_cameras() -> list[dict[str, Any]]:
+    with db_connection() as conn:
+        rows = conn.execute("SELECT * FROM cameras ORDER BY id ASC").fetchall()
+    return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
+
+
+def get_camera_by_name(name: str) -> dict[str, Any] | None:
+    with db_connection() as conn:
+        row = conn.execute("SELECT * FROM cameras WHERE name = ?", (name,)).fetchone()
+    if not row:
+        return None
+    return {**dict(row), "enabled": bool(row["enabled"])}
+
+
+def set_camera_enabled(name: str, enabled: bool) -> bool:
+    now_str = _fmt_dt(_local_now())
+    new_status = "connecting" if enabled else "deactivated"
+    with db_connection() as conn:
+        cur = conn.execute(
+            """
+            UPDATE cameras
+            SET enabled = ?, status = ?, updated_at = ?
+            WHERE name = ?
+            """,
+            (1 if enabled else 0, new_status, now_str, name),
+        )
+        return cur.rowcount > 0
+
+
+def update_camera_status(
+    name: str,
+    status: str,
+    fps: float = 0.0,
+    ai_fps: float = 0.0,
+    last_error: str | None = None,
+) -> None:
+    now_str = _fmt_dt(_local_now())
+    norm_status = status[:40]
+    last_frame = now_str if norm_status == "online" else None
+    with db_connection() as conn:
+        conn.execute(
+            """
+            UPDATE cameras
+            SET status = ?,
+                fps = ?,
+                ai_fps = ?,
+                last_frame_at = COALESCE(?, last_frame_at),
+                last_error = ?,
+                updated_at = ?
+            WHERE name = ?
+              AND (enabled = 1 OR ? IN ('deactivated', 'offline'))
+            """,
+            (
+                norm_status,
+                float(fps),
+                float(ai_fps),
+                last_frame,
+                last_error,
+                now_str,
+                name,
+                norm_status,
+            ),
+        )
+
+
+def upsert_heartbeat(
+    component: str,
+    status: str,
+    pid: int | None = None,
+    fps: float = 0.0,
+    ai_fps: float = 0.0,
+    models_json: str | None = None,
+) -> None:
+    now_str = _fmt_dt(_local_now())
+    with db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO system_heartbeat
+                (component, status, pid, fps, ai_fps, models_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(component) DO UPDATE SET
+                status = excluded.status,
+                pid = excluded.pid,
+                fps = excluded.fps,
+                ai_fps = excluded.ai_fps,
+                models_json = excluded.models_json,
+                updated_at = excluded.updated_at
+            """,
+            (component[:60], status[:40], pid, float(fps), float(ai_fps), models_json, now_str),
+        )
+
+
+def get_heartbeats() -> list[dict[str, Any]]:
+    with db_connection() as conn:
+        rows = conn.execute("SELECT * FROM system_heartbeat ORDER BY component ASC").fetchall()
+    return [dict(r) for r in rows]

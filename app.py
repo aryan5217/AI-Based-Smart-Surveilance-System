@@ -16,6 +16,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import math
 import os
+import queue
 import re
 import threading
 import time
@@ -39,6 +40,9 @@ from werkzeug.utils import secure_filename
 
 import config
 import database as db
+from sentinel.events import event_bus, format_sse
+from sentinel.health import collect_system_health
+from sentinel.storage import get_storage_usage, run_retention_sweep
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
@@ -258,6 +262,43 @@ def _current_csrf_token() -> str:
     return ""
 
 
+def _session_still_valid(sid: str | None) -> bool:
+    """Re-verify an active session during long-lived streams/SSE so logout stops delivery."""
+    if not config.AUTH_REQUIRED:
+        return True
+    return db.get_active_session(sid) is not None
+
+
+def _offset_arg(name: str = "offset") -> int:
+    raw = request.args.get(name)
+    if raw is None:
+        return 0
+    try:
+        return max(0, min(int(raw), 1_000_000))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _make_stream_guard(on_release=None):
+    """Return an idempotent, thread-safe stream cleanup callback releasing _stream_semaphore."""
+    lock = threading.Lock()
+    done = False
+
+    def release() -> None:
+        nonlocal done
+        with lock:
+            if done:
+                return
+            done = True
+        try:
+            if on_release is not None:
+                on_release()
+        finally:
+            _stream_semaphore.release()
+
+    return release
+
+
 def _limit_arg(name: str, default: int) -> int:
     raw = request.args.get(name)
     if raw is None:
@@ -296,7 +337,10 @@ def _stream_file_range(full_path: str, byte_start: int, length: int):
 
 
 def _send_video_file(full_path: str) -> Response:
-    file_size = os.path.getsize(full_path)
+    try:
+        file_size = os.path.getsize(full_path)
+    except OSError:
+        abort(404)
     if file_size <= 0:
         abort(404)
 
@@ -373,10 +417,16 @@ def _validate_and_reencode_face_image(img_file, ext: str) -> bytes:
         raise ValueError("Invalid or corrupted image file.") from exc
 
 
-def create_app() -> Flask:
+def create_app(
+    camera_manager=None,
+    model_manager=None,
+    notifier=None,
+    face_registry=None,
+) -> Flask:
     """Build and configure the hardened Sentinel AI Flask application."""
     config.validate_security_config()
     db.init_db()
+    db.sync_configured_cameras(config.CAMERAS)
 
     flask_app = Flask(__name__, static_folder=os.path.join(config.BASE_DIR, "static"))
     flask_app.secret_key = config.SECRET_KEY
@@ -399,6 +449,7 @@ def create_app() -> Flask:
 
     os.makedirs(flask_app.static_folder, exist_ok=True)
     os.makedirs(config.FOOTAGE_DIR, exist_ok=True)
+    os.makedirs(config.SNAPSHOTS_DIR, exist_ok=True)
     os.makedirs(config.FACES_DIR, exist_ok=True)
 
     @flask_app.before_request
@@ -598,22 +649,61 @@ def create_app() -> Flask:
         _audit("logout", "success", actor=actor)
         return jsonify({"status": "logged_out"})
 
-    # ── AUTHENTICATED LIVE STREAM PROXY ──────────────────────
+    # ── AUTHENTICATED LIVE STREAM PROXY & SSE EVENTS ─────────
     @flask_app.route("/api/stream/<path:cam_name>", methods=["GET"])
     def proxy_live_stream(cam_name: str):
         decoded_name = urllib.parse.unquote(cam_name).strip()
         valid_cameras = {c["name"] for c in config.CAMERAS}
+        if camera_manager is not None and camera_manager.has_camera(decoded_name):
+            valid_cameras.add(decoded_name)
         if decoded_name not in valid_cameras:
             return jsonify({"error": "Camera not found"}), 404
 
         if not _stream_semaphore.acquire(blocking=False):
             return jsonify({"error": "Maximum concurrent stream viewers reached"}), 503
 
+        sid = session.get("sid")
+        check_interval = max(0.05, float(config.STREAM_SESSION_CHECK_INTERVAL_SEC))
+
+        # Fast in-process stream path when running under unified launcher
+        if camera_manager is not None and camera_manager.has_camera(decoded_name):
+            cleanup_local = _make_stream_guard()
+
+            def generate_local():
+                last_check = time.monotonic()
+                try:
+                    while True:
+                        now = time.monotonic()
+                        if now - last_check >= check_interval:
+                            last_check = now
+                            if not _session_still_valid(sid):
+                                break
+                        frame_bytes = camera_manager.get_latest_frame(decoded_name)
+                        if frame_bytes:
+                            if not _session_still_valid(sid):
+                                break
+                            yield (
+                                b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                                + frame_bytes
+                                + b"\r\n"
+                            )
+                        time.sleep(config.STREAM_FRAME_DELAY_SEC)
+                finally:
+                    cleanup_local()
+
+            resp = Response(
+                generate_local(),
+                mimetype="multipart/x-mixed-replace; boundary=frame",
+                headers={"Cache-Control": "no-store"},
+            )
+            resp.call_on_close(cleanup_local)
+            return resp
+
         upstream_path = f"/video_feed/{urllib.parse.quote(decoded_name, safe='')}"
         upstream_host = (
             config.STREAM_HOST if config.STREAM_HOST in config.LOOPBACK_HOSTS else "127.0.0.1"
         )
-        conn = http.client.HTTPConnection(upstream_host, config.STREAM_PORT, timeout=5)
+        conn = http.client.HTTPConnection(upstream_host, config.STREAM_PORT, timeout=1.5)
         try:
             conn.request(
                 "GET",
@@ -630,23 +720,33 @@ def create_app() -> Flask:
             _stream_semaphore.release()
             return jsonify({"error": "Camera stream unavailable"}), 503
 
-        released = {"done": False}
-
-        def cleanup() -> None:
-            if released["done"]:
-                return
-            released["done"] = True
-            try:
-                conn.close()
-            finally:
-                _stream_semaphore.release()
+        cleanup = _make_stream_guard(conn.close)
 
         def generate():
+            last_check = time.monotonic()
+            read_fn = getattr(upstream, "read1", upstream.read)
             try:
                 while True:
-                    chunk = upstream.read(_STREAM_CHUNK_BYTES)
+                    now = time.monotonic()
+                    if now - last_check >= check_interval:
+                        last_check = now
+                        if not _session_still_valid(sid):
+                            break
+                    try:
+                        chunk = read_fn(_STREAM_CHUNK_BYTES)
+                    except TimeoutError:
+                        last_check = time.monotonic()
+                        if not _session_still_valid(sid):
+                            break
+                        continue
+                    except (OSError, http.client.HTTPException):
+                        break
                     if not chunk:
                         break
+                    # Always re-verify session immediately before delivering an upstream chunk
+                    if not _session_still_valid(sid):
+                        break
+                    last_check = time.monotonic()
                     yield chunk
             finally:
                 cleanup()
@@ -659,18 +759,187 @@ def create_app() -> Flask:
         resp.call_on_close(cleanup)
         return resp
 
+    @flask_app.route("/api/events", methods=["GET"])
+    def stream_events():
+        """Authenticated Server-Sent Events stream with active session revocation checks."""
+        if not _stream_semaphore.acquire(blocking=False):
+            return jsonify({"error": "Maximum concurrent event streams reached"}), 503
+
+        sid = session.get("sid")
+        sub_id, sub_queue = event_bus.subscribe()
+        keepalive = max(0.2, float(config.SSE_KEEPALIVE_SEC))
+        check_interval = max(0.05, float(config.STREAM_SESSION_CHECK_INTERVAL_SEC))
+        poll_timeout = min(keepalive, check_interval)
+        cleanup = _make_stream_guard(lambda: event_bus.unsubscribe(sub_id))
+
+        def generate():
+            last_keepalive = time.monotonic()
+            try:
+                if not _session_still_valid(sid):
+                    return
+                yield format_sse(
+                    "connected",
+                    {
+                        "app_name": config.APP_NAME,
+                        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    },
+                )
+                while True:
+                    if not _session_still_valid(sid):
+                        break
+                    try:
+                        msg = sub_queue.get(timeout=poll_timeout)
+                    except queue.Empty:
+                        now = time.monotonic()
+                        if now - last_keepalive >= keepalive:
+                            last_keepalive = now
+                            yield ": keepalive\n\n"
+                        continue
+                    if msg is None:
+                        break
+                    if not _session_still_valid(sid):
+                        break
+                    yield format_sse(msg["event"], msg["data"])
+            finally:
+                cleanup()
+
+        resp = Response(
+            generate(),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        resp.call_on_close(cleanup)
+        return resp
+
+    # ── CAMERAS & SYSTEM HEALTH ──────────────────────────────
+    @flask_app.route("/api/cameras", methods=["GET"])
+    def list_cameras():
+        if camera_manager is not None:
+            cams = camera_manager.camera_statuses()
+        else:
+            cams = db.get_cameras()
+        return jsonify({"cameras": cams, "count": len(cams)})
+
+    @flask_app.route("/api/cameras/<path:cam_name>/state", methods=["PATCH", "POST"])
+    def set_camera_state(cam_name: str):
+        decoded_name = urllib.parse.unquote(cam_name).strip()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            return jsonify({"error": "JSON object with boolean 'enabled' required"}), 400
+        enabled = bool(data["enabled"])
+
+        if camera_manager is not None:
+            updated = camera_manager.set_camera_enabled(decoded_name, enabled)
+        else:
+            updated = db.set_camera_enabled(decoded_name, enabled)
+
+        if not updated:
+            return jsonify({"error": "Camera not found"}), 404
+
+        event_bus.publish(
+            "camera_status",
+            {
+                "camera_name": decoded_name,
+                "enabled": enabled,
+                "status": "connecting" if enabled else "deactivated",
+            },
+        )
+        _audit(
+            "camera_state",
+            "success",
+            resource=f"/api/cameras/{decoded_name}/state",
+            detail=f"enabled={enabled}",
+        )
+        return jsonify(
+            {
+                "status": "updated",
+                "camera_name": decoded_name,
+                "enabled": enabled,
+            }
+        )
+
+    @flask_app.route("/api/system/health", methods=["GET"])
+    def system_health():
+        return jsonify(
+            collect_system_health(
+                camera_manager=camera_manager,
+                model_manager=model_manager,
+                notifier=notifier,
+            )
+        )
+
+    @flask_app.route("/api/storage/retention/run", methods=["POST"])
+    def trigger_retention():
+        if camera_manager is not None:
+            result = run_retention_sweep(active_files=camera_manager.active_recording_paths)
+        else:
+            # Two-process safety: protect recently written segments when camera_manager is external
+            result = run_retention_sweep(
+                active_files=[],
+                active_grace_sec=max(60, int(config.RECORD_SEGMENT_SECONDS) + 30),
+            )
+        _audit(
+            "retention_sweep",
+            "success",
+            detail=f"deleted_footage={result['deleted_footage']} freed={result['freed_bytes']}",
+        )
+        return jsonify({"status": "ok", **result, "storage": get_storage_usage()})
+
     # ── ALERTS ───────────────────────────────────────────────
     @flask_app.route("/api/alerts", methods=["GET"])
     def get_alerts():
         limit = _limit_arg("limit", 100)
+        offset = _offset_arg("offset")
         severity = request.args.get("severity")
         unacked = request.args.get("unacknowledged", "false").lower() == "true"
-        alerts = db.get_alerts(
+        search = request.args.get("search")
+        camera_name = request.args.get("camera")
+        alert_type = request.args.get("type")
+        date_from = request.args.get("from")
+        date_to = request.args.get("to")
+        alerts, total = db.query_alerts(
             limit=limit,
+            offset=offset,
             severity=severity,
             unacknowledged_only=unacked,
+            search=search,
+            camera_name=camera_name,
+            alert_type=alert_type,
+            date_from=date_from,
+            date_to=date_to,
         )
-        return jsonify({"alerts": alerts, "count": len(alerts)})
+        return jsonify(
+            {
+                "alerts": alerts,
+                "count": len(alerts),
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(alerts)) < total,
+            }
+        )
+
+    @flask_app.route("/api/alerts/<int:alert_id>/snapshot", methods=["GET"])
+    def get_alert_snapshot(alert_id: int):
+        alert = db.get_alert_by_id(alert_id)
+        if not alert or not alert.get("snapshot_path"):
+            return jsonify({"error": "Snapshot not found"}), 404
+        full_path, status = _resolve_within_status(
+            config.SNAPSHOTS_DIR, alert.get("snapshot_path"), ALLOWED_IMAGE_EXTS
+        )
+        if status == "blocked":
+            _audit("snapshot_read", "denied", detail=f"Blocked snapshot path for alert={alert_id}")
+            return jsonify({"error": "Snapshot not found"}), 404
+        if not full_path:
+            return jsonify({"error": "Snapshot not found"}), 404
+        ext = os.path.splitext(full_path)[1].lower()
+        mime = "image/png" if ext == ".png" else "image/jpeg"
+        resp = send_file(full_path, mimetype=mime)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @flask_app.route("/api/alert", methods=["POST"])
     def receive_alert():
@@ -722,6 +991,18 @@ def create_app() -> Flask:
             severity=severity,
             person_name=raw_person if isinstance(raw_person, str) else None,
         )
+        event_bus.publish(
+            "alert",
+            {
+                "id": alert_id,
+                "camera_name": raw_cam.strip(),
+                "label": label,
+                "confidence": conf_val,
+                "alert_type": alert_type,
+                "severity": severity,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            },
+        )
         return jsonify({"status": "ok", "id": alert_id}), 201
 
     @flask_app.route("/api/alerts/acknowledge/<int:alert_id>", methods=["POST"])
@@ -749,8 +1030,14 @@ def create_app() -> Flask:
     @flask_app.route("/api/stats", methods=["GET"])
     def get_stats():
         stats = db.get_stats()
-        stats["cameras_configured"] = len(config.CAMERAS)
-        stats["cameras_active"] = len(config.CAMERAS)
+        cams = (
+            camera_manager.camera_statuses()
+            if camera_manager is not None
+            else db.get_cameras()
+        )
+        stats["cameras_configured"] = len(cams) if cams else len(config.CAMERAS)
+        stats["cameras_enabled"] = sum(1 for c in cams if bool(c.get("enabled", True)))
+        stats["cameras_active"] = sum(1 for c in cams if c.get("status") == "online")
         stats["server_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         stats["system_uptime"] = stats["server_time"]
         stats["recording"] = bool(config.RECORD_ON_DETECTION or config.CONTINUOUS_RECORDING)
@@ -766,7 +1053,16 @@ def create_app() -> Flask:
     @flask_app.route("/api/footage", methods=["GET"])
     def get_footage():
         limit = _limit_arg("limit", 30)
-        footage = db.get_footage_list(limit=limit)
+        offset = _offset_arg("offset")
+        footage, total = db.query_footage(
+            limit=limit,
+            offset=offset,
+            camera_name=request.args.get("camera"),
+            trigger=request.args.get("trigger"),
+            search=request.args.get("search"),
+            date_from=request.args.get("from"),
+            date_to=request.args.get("to"),
+        )
         # Never expose raw server filesystem paths in list responses
         sanitized = [
             {
@@ -780,7 +1076,17 @@ def create_app() -> Flask:
             }
             for item in footage
         ]
-        return jsonify({"footage": sanitized, "count": len(sanitized)})
+        return jsonify(
+            {
+                "footage": sanitized,
+                "count": len(sanitized),
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(sanitized)) < total,
+                "storage": get_storage_usage(),
+            }
+        )
 
     @flask_app.route("/footage/id/<int:footage_id>")
     def stream_footage_by_id(footage_id: int):
@@ -809,9 +1115,16 @@ def create_app() -> Flask:
         if not footage:
             return jsonify({"error": "Footage not found"}), 404
 
-        full_path = _safe_resolve_within(
+        full_path, status = _resolve_within_status(
             config.FOOTAGE_DIR, footage.get("filepath"), ALLOWED_VIDEO_EXTS
         )
+        if status == "blocked":
+            _audit(
+                "footage_stream",
+                "denied",
+                detail=f"Blocked out-of-bounds path for id={footage_id}",
+            )
+            return jsonify({"error": "Footage file not found"}), 404
         if not full_path:
             return jsonify({"error": "Footage file not found"}), 404
 
@@ -823,41 +1136,42 @@ def create_app() -> Flask:
         if not _stream_semaphore.acquire(blocking=False):
             return jsonify({"error": "Maximum concurrent stream viewers reached"}), 503
 
-        released = {"done": False}
-        cap_holder: dict[str, object] = {"cap": None}
-
-        def cleanup() -> None:
-            if released["done"]:
-                return
-            released["done"] = True
-            try:
-                cap = cap_holder.get("cap")
-                if cap is not None:
-                    cap.release()
-            finally:
-                _stream_semaphore.release()
+        stop_flag = threading.Event()
+        cleanup = _make_stream_guard(stop_flag.set)
+        sid = session.get("sid")
+        check_interval = max(0.05, float(config.STREAM_SESSION_CHECK_INTERVAL_SEC))
 
         def generate():
+            last_check = time.monotonic()
+            cap = None
             try:
                 cap = cv2.VideoCapture(full_path)
-                cap_holder["cap"] = cap
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
                 fps = raw_fps if (raw_fps and not math.isnan(raw_fps) and raw_fps > 0) else 15.0
                 delay = min(max(1.0 / fps, 0.01), 0.2)
-                while True:
+                while not stop_flag.is_set():
+                    now = time.monotonic()
+                    if now - last_check >= check_interval:
+                        last_check = now
+                        if not _session_still_valid(sid):
+                            break
                     ok, frame = cap.read()
                     if not ok:
                         break
                     ok, buf = cv2.imencode(".jpg", frame)
                     if not ok:
                         continue
+                    if stop_flag.is_set():
+                        break
                     yield (
                         b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
                         + buf.tobytes()
                         + b"\r\n"
                     )
-                    time.sleep(delay)
+                    stop_flag.wait(delay)
             finally:
+                if cap is not None:
+                    cap.release()
                 cleanup()
 
         resp = Response(
@@ -871,7 +1185,12 @@ def create_app() -> Flask:
     @flask_app.route("/footage/<path:filename>")
     def stream_footage(filename: str):
         """Stream a recorded video clip strictly within FOOTAGE_DIR."""
-        full_path = _safe_resolve_within(config.FOOTAGE_DIR, filename, ALLOWED_VIDEO_EXTS)
+        full_path, status = _resolve_within_status(
+            config.FOOTAGE_DIR, filename, ALLOWED_VIDEO_EXTS
+        )
+        if status == "blocked":
+            _audit("footage_read", "denied", detail="Blocked out-of-bounds filename request")
+            return jsonify({"error": "Video not found"}), 404
         if not full_path:
             return jsonify({"error": "Video not found"}), 404
         return _send_video_file(full_path)
@@ -1005,6 +1324,8 @@ def create_app() -> Flask:
                 except OSError:
                     logger.warning("Could not clean up replaced face image for id=%s", face_id)
 
+        if face_registry is not None:
+            face_registry.invalidate()
         _audit(
             "face_register",
             "success",
@@ -1040,6 +1361,8 @@ def create_app() -> Flask:
             return jsonify({"error": "Invalid access_level"}), 400
 
         db.update_face_access_level(face_id, access_level)
+        if face_registry is not None:
+            face_registry.invalidate()
         _audit(
             "face_update_access",
             "success",
@@ -1079,6 +1402,8 @@ def create_app() -> Flask:
             )
 
         db.delete_face(face_id)
+        if face_registry is not None:
+            face_registry.invalidate()
         _audit("face_delete", "success", resource=f"/api/faces/{face_id}")
         return jsonify(
             {
@@ -1120,7 +1445,8 @@ if __name__ == "__main__":
     try:
         from waitress import serve
 
-        serve(app, host=config.FLASK_HOST, port=config.FLASK_PORT, threads=8)
+        waitress_threads = max(20, int(config.MAX_CONCURRENT_STREAMS) * 2 + 8)
+        serve(app, host=config.FLASK_HOST, port=config.FLASK_PORT, threads=waitress_threads)
     except ImportError:
         app.run(
             host=config.FLASK_HOST,

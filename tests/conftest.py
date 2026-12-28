@@ -14,6 +14,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Configure isolated temporary storage and secure test credentials."""
     data_dir = tmp_path / "data"
     footage_dir = data_dir / "footage"
+    snapshots_dir = data_dir / "snapshots"
     faces_dir = data_dir / "known_faces"
     log_dir = data_dir / "logs"
     db_path = data_dir / "surveillance.db"
@@ -22,6 +23,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "DATA_DIR": str(data_dir),
         "DB_PATH": str(db_path),
         "FOOTAGE_DIR": str(footage_dir),
+        "SNAPSHOTS_DIR": str(snapshots_dir),
         "FACES_DIR": str(faces_dir),
         "LOG_DIR": str(log_dir),
         "AUTH_REQUIRED": "true",
@@ -39,6 +41,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "ENGINE_API_TOKEN": "",
         "LOGIN_RATE_LIMIT_ATTEMPTS": "5",
         "LOGIN_RATE_LIMIT_WINDOW_SEC": "60",
+        "STREAM_SESSION_CHECK_INTERVAL_SEC": "0.05",
+        "SSE_KEEPALIVE_SEC": "0.5",
     }
     for key, value in env_vars.items():
         monkeypatch.setenv(key, value)
@@ -46,11 +50,13 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
     monkeypatch.delenv("ALLOW_NON_LOCAL_BIND", raising=False)
     monkeypatch.delenv("FLASK_DEBUG", raising=False)
+    monkeypatch.delenv("CAMERAS_JSON", raising=False)
 
     return {
         "tmp_path": tmp_path,
         "data_dir": data_dir,
         "footage_dir": footage_dir,
+        "snapshots_dir": snapshots_dir,
         "faces_dir": faces_dir,
         "log_dir": log_dir,
         "db_path": db_path,
@@ -60,10 +66,14 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture()
 def reloaded_modules(isolated_env):
-    """Reload config, database, and app with isolated test environment."""
-    for mod_name in ("app", "database", "config"):
-        if mod_name in sys.modules:
-            del sys.modules[mod_name]
+    """Reload config, database, sentinel submodules, and app with isolated test environment."""
+    to_purge = [
+        name
+        for name in list(sys.modules)
+        if name in ("app", "database", "config", "ai_engine") or name.startswith("sentinel")
+    ]
+    for mod_name in to_purge:
+        del sys.modules[mod_name]
 
     config = importlib.import_module("config")
     database = importlib.import_module("database")
