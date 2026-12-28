@@ -1,259 +1,275 @@
 """
 ============================================================
-  AI SMART SURVEILLANCE SYSTEM
-  app.py — Flask Backend Server
-  Member 2's responsibility
-
-  HOW TO RUN:
-    python app.py
-
-  API ENDPOINTS:
-    GET  /                    → Dashboard UI
-    GET  /api/alerts          → All alerts (paginated)
-    GET  /api/stats           → System statistics
-    GET  /api/plates          → License plate log
-    GET  /api/footage         → Footage index
-    POST /api/alert           → (used by ai_engine internally)
-    POST /api/alerts/acknowledge/<id>  → Mark alert as seen
-    POST /api/alerts/clear    → Clear all alerts
-    GET  /api/faces           → List registered faces
-    POST /api/faces/register  → Register a new face
-    GET  /footage/<filename>  → Stream a recorded clip
+  SENTINEL AI — SURVEILLANCE SYSTEM
+  app.py — Hardened Flask Backend & API Server
 ============================================================
 """
 
-from flask import (Flask, jsonify, request, session,
-                   send_from_directory, send_file, Response, abort)
-from flask_cors import CORS
-from werkzeug.utils import secure_filename
-from datetime import datetime
+from __future__ import annotations
+
+from collections import deque
+from datetime import datetime, timedelta
+import hmac
+import http.client
+import io
+import logging
+from logging.handlers import RotatingFileHandler
+import math
 import os
 import re
+import threading
+import time
 import urllib.parse
+import uuid
+
+from flask import (
+    Flask,
+    Response,
+    abort,
+    g,
+    jsonify,
+    request,
+    send_file,
+    send_from_directory,
+    session,
+)
+from flask_cors import CORS
+from PIL import Image, UnidentifiedImageError
+from werkzeug.utils import secure_filename
 
 import config
 import database as db
 
-FACE_ACCESS_LEVELS = ("authorized", "watchlist", "criminal", "banned", "suspicious")
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
-# ── SETUP ────────────────────────────────────────────────────
-app = Flask(__name__, static_folder=os.path.join(config.BASE_DIR, "static"))
-app.secret_key = config.SECRET_KEY
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_NAME=config.SESSION_COOKIE_NAME,
-)
-CORS(app, supports_credentials=True)
-
-os.makedirs(app.static_folder, exist_ok=True)
-os.makedirs(config.FOOTAGE_DIR, exist_ok=True)
-os.makedirs(config.FACES_DIR, exist_ok=True)
+FACE_ACCESS_LEVELS = config.FACE_ACCESS_LEVELS
+ALLOWED_VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".webm")
+ALLOWED_IMAGE_EXTS = (".jpg", ".jpeg", ".png")
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9 _.'-]{1,80}$")
+_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
+_VIDEO_CHUNK_BYTES = 64 * 1024
+_STREAM_CHUNK_BYTES = 16 * 1024
 
 
-def _limit_arg(name, default):
-    value = request.args.get(name, default, type=int)
-    return max(1, min(value or default, getattr(config, "MAX_API_LIMIT", 500)))
-
-
-def _is_authenticated():
-    return (not config.AUTH_REQUIRED) or session.get("admin_authed") is True
-
-
-@app.before_request
-def require_dashboard_auth():
-    public_endpoints = {
-        "index",
-        "health",
-        "client_config",
-        "auth_status",
-        "login",
-        "logout",
-        "receive_alert",
-        "static",
-    }
-    if request.endpoint in public_endpoints or request.path.startswith("/static/"):
-        return None
-    if _is_authenticated():
-        return None
-    return jsonify({"error": "Authentication required"}), 401
-
-
-@app.after_request
-def add_common_headers(resp):
-    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-    return resp
-
-
-# ── DASHBOARD ────────────────────────────────────────────────
-@app.route("/")
-def index():
-    return send_from_directory(app.static_folder, "index.html")
-
-
-@app.route("/api/health", methods=["GET"])
-def health():
-    db_ready = os.path.exists(config.DB_PATH)
-    footage_ready = os.path.isdir(config.FOOTAGE_DIR)
-    faces_ready = os.path.isdir(config.FACES_DIR)
-    return jsonify({
-        "status": "ok",
-        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "database_ready": db_ready,
-        "footage_ready": footage_ready,
-        "faces_ready": faces_ready,
-    })
-
-
-@app.route("/api/config", methods=["GET"])
-def client_config():
-    camera_name = config.CAMERAS[0]["name"] if config.CAMERAS else "CAM-01"
-    return jsonify({
-        "auth_required": config.AUTH_REQUIRED,
-        "authenticated": _is_authenticated(),
-        "camera_name": camera_name,
-        "stream_url": (
-            f"{config.STREAM_PUBLIC_URL.rstrip('/')}/video_feed/"
-            f"{urllib.parse.quote(camera_name)}"
-        ),
-    })
-
-
-@app.route("/api/auth/status", methods=["GET"])
-def auth_status():
-    return jsonify({
-        "authenticated": _is_authenticated(),
-        "auth_required": config.AUTH_REQUIRED,
-    })
-
-
-@app.route("/api/auth/login", methods=["POST"])
-def login():
-    data = request.get_json(silent=True) or {}
-    admin_id = str(data.get("admin_id", "")).strip()
-    password = str(data.get("password", ""))
-
-    if (not config.AUTH_REQUIRED or
-            (admin_id == config.ADMIN_ID and password == config.ADMIN_PASSWORD)):
-        session["admin_authed"] = True
-        return jsonify({"status": "ok", "authenticated": True})
-
-    return jsonify({"error": "Invalid admin ID or password"}), 401
-
-
-@app.route("/api/auth/logout", methods=["POST"])
-def logout():
-    session.clear()
-    return jsonify({"status": "logged_out"})
-
-
-# ── ALERTS ───────────────────────────────────────────────────
-@app.route("/api/alerts", methods=["GET"])
-def get_alerts():
-    limit    = _limit_arg("limit", 100)
-    severity = request.args.get("severity", None)
-    unacked  = request.args.get("unacknowledged", "false").lower() == "true"
-    alerts   = db.get_alerts(limit=limit, severity=severity,
-                              unacknowledged_only=unacked)
-    return jsonify({"alerts": alerts, "count": len(alerts)})
-
-
-@app.route("/api/alert", methods=["POST"])
-def receive_alert():
-    """Internal endpoint — called by ai_engine.py."""
-    data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"error": "No JSON body"}), 400
-    db.insert_alert(
-        camera_name  = data.get("camera_name", "CAM-01"),
-        label        = data.get("label", "unknown"),
-        confidence   = data.get("confidence", 0),
-        alert_type   = data.get("type", "detection"),
-        severity     = data.get("severity", "LOW"),
-        person_name  = data.get("person_name"),
-        plate_text   = data.get("plate_text"),
-        footage_path = data.get("footage_path"),
+def _configure_logger() -> logging.Logger:
+    logger = logging.getLogger("sentinel.api")
+    if logger.handlers:
+        return logger
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
-    return jsonify({"status": "ok"}), 200
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+    try:
+        os.makedirs(config.LOG_DIR, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            config.AUDIT_LOG_PATH,
+            maxBytes=2 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    except OSError:
+        pass
+    return logger
 
 
-@app.route("/api/alerts/acknowledge/<int:alert_id>", methods=["POST"])
-def acknowledge(alert_id):
-    db.acknowledge_alert(alert_id)
-    return jsonify({"status": "acknowledged", "id": alert_id})
+class LoginRateLimiter:
+    """Thread-safe sliding-window rate limiter keyed by client IP."""
+
+    def __init__(self, max_attempts: int, window_sec: int, max_keys: int = 4096) -> None:
+        self._max_attempts = max(1, int(max_attempts))
+        self._window_sec = max(1, int(window_sec))
+        self._max_keys = max(64, int(max_keys))
+        self._hits: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, bucket: deque[float], now: float) -> None:
+        cutoff = now - self._window_sec
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+    def _sweep_locked(self, now: float) -> None:
+        if len(self._hits) <= self._max_keys:
+            return
+        for key in list(self._hits.keys()):
+            bucket = self._hits[key]
+            self._prune(bucket, now)
+            if not bucket:
+                self._hits.pop(key, None)
+
+    def retry_after(self, key: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._hits.get(key)
+            if not bucket:
+                return 0
+            self._prune(bucket, now)
+            if not bucket:
+                self._hits.pop(key, None)
+                return 0
+            if len(bucket) < self._max_attempts:
+                return 0
+            remaining = int(math.ceil(self._window_sec - (now - bucket[0])))
+            return max(1, remaining)
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._sweep_locked(now)
+            bucket = self._hits.setdefault(key, deque())
+            self._prune(bucket, now)
+            bucket.append(now)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
 
 
-@app.route("/api/alerts/clear", methods=["POST"])
-def clear_alerts():
-    db.clear_alerts()
-    return jsonify({"status": "cleared"})
+def _const_eq(left: str, right: str) -> bool:
+    return hmac.compare_digest(str(left or "").encode("utf-8"), str(right or "").encode("utf-8"))
 
 
-# ── STATS ────────────────────────────────────────────────────
-@app.route("/api/stats", methods=["GET"])
-def get_stats():
-    stats = db.get_stats()
-    stats["cameras_active"] = len(config.CAMERAS)
-    stats["system_uptime"]  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    stats["recording"]      = config.RECORD_ON_DETECTION
-    stats["email_alerts"]   = config.EMAIL_ENABLED
-    return jsonify(stats)
+def _clean_log_text(value: str | None, max_len: int = 200) -> str:
+    return re.sub(r"[\r\n\t]+", " ", str(value or "")).strip()[:max_len]
 
 
-@app.route("/api/analytics", methods=["GET"])
-def get_analytics():
-    days = request.args.get("days", 14, type=int)
-    return jsonify(db.get_analytics(days=days))
+logger = _configure_logger()
+_login_limiter = LoginRateLimiter(
+    config.LOGIN_RATE_LIMIT_ATTEMPTS,
+    config.LOGIN_RATE_LIMIT_WINDOW_SEC,
+)
+_stream_semaphore = threading.BoundedSemaphore(config.MAX_CONCURRENT_STREAMS)
 
 
-# ── PLATES ───────────────────────────────────────────────────
-@app.route("/api/plates", methods=["GET"])
-def get_plates():
-    limit  = _limit_arg("limit", 50)
-    plates = db.get_plate_log(limit=limit)
-    return jsonify({"plates": plates, "count": len(plates)})
+def _client_ip() -> str:
+    return (request.remote_addr or "unknown")[:64]
 
 
-# ── FOOTAGE ──────────────────────────────────────────────────
-@app.route("/api/footage", methods=["GET"])
-def get_footage():
-    limit   = _limit_arg("limit", 30)
-    footage = db.get_footage_list(limit=limit)
-    return jsonify({"footage": footage, "count": len(footage)})
+def _audit(
+    action: str,
+    outcome: str,
+    resource: str | None = None,
+    detail: str | None = None,
+    actor: str | None = None,
+) -> None:
+    resolved_actor = actor
+    if resolved_actor is None:
+        active = getattr(g, "active_session", None)
+        resolved_actor = active["admin_id"] if active else None
+    ip = _client_ip()
+    safe_actor = _clean_log_text(resolved_actor, 120) if resolved_actor else None
+    safe_resource = _clean_log_text(resource or request.path, 200)
+    safe_detail = _clean_log_text(detail, 400) if detail else None
+    logger.info(
+        "audit action=%s outcome=%s actor=%s ip=%s resource=%s detail=%s",
+        _clean_log_text(action, 80),
+        _clean_log_text(outcome, 40),
+        safe_actor or "-",
+        ip,
+        safe_resource,
+        safe_detail or "-",
+    )
+    try:
+        db.record_audit_event(
+            action=_clean_log_text(action, 80),
+            outcome=_clean_log_text(outcome, 40),
+            actor=safe_actor,
+            ip_address=ip,
+            resource=safe_resource,
+            detail=safe_detail,
+        )
+    except Exception:
+        logger.warning("Failed to persist audit event for action=%s", _clean_log_text(action, 80))
 
 
-def _resolve_footage_path(filepath, allow_absolute=True):
-    if not filepath:
-        return None
+def _resolve_within_status(
+    base_dir: str,
+    candidate: str | None,
+    allowed_exts: tuple[str, ...],
+) -> tuple[str | None, str]:
+    """
+    Resolve candidate strictly inside base_dir without following symlinks outside.
+    Returns (resolved_path, status) where status is 'ok', 'missing', or 'blocked'.
+    """
+    if not candidate or not isinstance(candidate, str):
+        return None, "missing"
+    raw = urllib.parse.unquote(candidate).strip()
+    if not raw or "\x00" in raw:
+        return None, "blocked"
 
-    filepath = urllib.parse.unquote(filepath).strip()
-    basename = os.path.basename(filepath)
-    candidates = []
-
-    if allow_absolute:
-        candidates.append(filepath)
-
-    if basename:
-        candidates.append(os.path.join(config.FOOTAGE_DIR, basename))
-
-    for path in candidates:
-        if path and os.path.exists(path):
-            return path
-
-    if basename:
-        try:
-            for f in os.listdir(config.FOOTAGE_DIR):
-                if f == basename or f.replace(" ", "_") == basename.replace(" ", "_"):
-                    path = os.path.join(config.FOOTAGE_DIR, f)
-                    if os.path.exists(path):
-                        return path
-        except Exception:
-            pass
-
-    return None
+    real_base = os.path.realpath(base_dir)
+    target = raw if os.path.isabs(raw) else os.path.join(real_base, raw)
+    if os.path.islink(target):
+        return None, "blocked"
+    real_target = os.path.realpath(target)
+    try:
+        common = os.path.commonpath([real_base, real_target])
+    except ValueError:
+        return None, "blocked"
+    if common != real_base or real_target == real_base:
+        return None, "blocked"
+    ext = os.path.splitext(real_target)[1].lower()
+    if ext not in allowed_exts:
+        return None, "blocked"
+    if os.path.isfile(real_target):
+        return real_target, "ok"
+    return None, "missing"
 
 
-def _video_mimetype(full_path):
+def _safe_resolve_within(
+    base_dir: str,
+    candidate: str | None,
+    allowed_exts: tuple[str, ...],
+) -> str | None:
+    resolved, status = _resolve_within_status(base_dir, candidate, allowed_exts)
+    return resolved if status == "ok" else None
+
+
+def _allowed_origin(origin: str) -> bool:
+    clean = (origin or "").strip().rstrip("/")
+    if not clean:
+        return True
+    allowed = {o.rstrip("/") for o in config.CORS_ALLOWED_ORIGINS}
+    return clean in allowed
+
+
+def _is_authenticated() -> bool:
+    if not config.AUTH_REQUIRED:
+        return True
+    sid = session.get("sid")
+    active = db.get_active_session(sid)
+    g.active_session = active
+    return active is not None
+
+
+def _current_csrf_token() -> str:
+    active = getattr(g, "active_session", None)
+    if active:
+        return str(active["csrf_token"])
+    return ""
+
+
+def _limit_arg(name: str, default: int) -> int:
+    raw = request.args.get(name)
+    if raw is None:
+        return max(1, min(default, config.MAX_API_LIMIT))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, config.MAX_API_LIMIT))
+
+
+def _video_mimetype(full_path: str) -> str:
     ext = os.path.splitext(full_path)[1].lower()
     if ext == ".webm":
         return "video/webm"
@@ -262,51 +278,64 @@ def _video_mimetype(full_path):
     return "application/octet-stream"
 
 
-def _inline_disposition(full_path):
+def _inline_disposition(full_path: str) -> str:
     name = urllib.parse.quote(os.path.basename(full_path))
     return f"inline; filename*=UTF-8''{name}"
 
 
-def _send_video_file(full_path):
+def _stream_file_range(full_path: str, byte_start: int, length: int):
+    remaining = length
+    with open(full_path, "rb") as fh:
+        fh.seek(byte_start)
+        while remaining > 0:
+            chunk = fh.read(min(_VIDEO_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+def _send_video_file(full_path: str) -> Response:
     file_size = os.path.getsize(full_path)
     if file_size <= 0:
         abort(404)
 
     mimetype = _video_mimetype(full_path)
-    range_header = request.headers.get("Range", None)
+    range_header = request.headers.get("Range")
 
     if range_header:
-        byte_start = 0
-        byte_end   = file_size - 1
-        match = re.search(r"bytes=(\d+)-(\d*)", range_header)
-        if match:
-            byte_start = int(match.group(1))
-            if match.group(2):
-                byte_end = min(int(match.group(2)), file_size - 1)
+        match = _RANGE_RE.fullmatch(range_header.strip())
+        if not match:
+            return Response(
+                status=416,
+                headers={
+                    "Content-Range": f"bytes */{file_size}",
+                    "Accept-Ranges": "bytes",
+                },
+            )
+        byte_start = int(match.group(1))
+        byte_end = min(int(match.group(2)), file_size - 1) if match.group(2) else file_size - 1
         if byte_start >= file_size or byte_start > byte_end:
             return Response(
                 status=416,
                 headers={
                     "Content-Range": f"bytes */{file_size}",
                     "Accept-Ranges": "bytes",
-                }
+                },
             )
         length = byte_end - byte_start + 1
-
-        with open(full_path, "rb") as f:
-            f.seek(byte_start)
-            data = f.read(length)
-
         return Response(
-            data, 206,
+            _stream_file_range(full_path, byte_start, length),
+            status=206,
+            direct_passthrough=True,
             headers={
-                "Content-Range":  f"bytes {byte_start}-{byte_end}/{file_size}",
-                "Accept-Ranges":  "bytes",
+                "Content-Range": f"bytes {byte_start}-{byte_end}/{file_size}",
+                "Accept-Ranges": "bytes",
                 "Content-Length": str(length),
-                "Content-Type":   mimetype,
+                "Content-Type": mimetype,
                 "Content-Disposition": _inline_disposition(full_path),
-                "Cache-Control": "no-cache",
-            }
+                "Cache-Control": "no-store",
+            },
         )
 
     resp = send_file(
@@ -318,217 +347,784 @@ def _send_video_file(full_path):
     )
     resp.headers["Accept-Ranges"] = "bytes"
     resp.headers["Content-Disposition"] = _inline_disposition(full_path)
-    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
-@app.route("/footage/id/<int:footage_id>")
-def stream_footage_by_id(footage_id):
-    footage = db.get_footage_by_id(footage_id)
-    if not footage:
-        abort(404)
+def _validate_and_reencode_face_image(img_file, ext: str) -> bytes:
+    """Validate uploaded bytes as a genuine image and re-encode to strip EXIF/metadata."""
+    raw = img_file.read()
+    if not raw:
+        raise ValueError("Uploaded image is empty.")
+    try:
+        with Image.open(io.BytesIO(raw)) as probe:
+            probe.verify()
+        with Image.open(io.BytesIO(raw)) as decoded:
+            fmt = (decoded.format or "").upper()
+            if fmt not in ("JPEG", "PNG"):
+                raise ValueError("Only genuine JPEG and PNG images are accepted.")
+            out = io.BytesIO()
+            if ext == ".png":
+                decoded.convert("RGB").save(out, format="PNG")
+            else:
+                decoded.convert("RGB").save(out, format="JPEG", quality=92)
+            return out.getvalue()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+        raise ValueError("Invalid or corrupted image file.") from exc
 
-    full_path = _resolve_footage_path(footage["filepath"])
-    if not full_path:
-        abort(404)
 
-    return _send_video_file(full_path)
+def create_app() -> Flask:
+    """Build and configure the hardened Sentinel AI Flask application."""
+    config.validate_security_config()
+    db.init_db()
+
+    flask_app = Flask(__name__, static_folder=os.path.join(config.BASE_DIR, "static"))
+    flask_app.secret_key = config.SECRET_KEY
+    flask_app.permanent_session_lifetime = timedelta(minutes=config.SESSION_LIFETIME_MINUTES)
+    flask_app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=config.SESSION_COOKIE_SECURE,
+        SESSION_COOKIE_NAME=config.SESSION_COOKIE_NAME,
+        MAX_CONTENT_LENGTH=config.MAX_UPLOAD_MB * 1024 * 1024,
+    )
+
+    CORS(
+        flask_app,
+        origins=config.CORS_ALLOWED_ORIGINS,
+        supports_credentials=True,
+        allow_headers=["Content-Type", "X-CSRF-Token"],
+        methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    )
+
+    os.makedirs(flask_app.static_folder, exist_ok=True)
+    os.makedirs(config.FOOTAGE_DIR, exist_ok=True)
+    os.makedirs(config.FACES_DIR, exist_ok=True)
+
+    @flask_app.before_request
+    def enforce_security_guards():
+        if request.method == "OPTIONS":
+            return None
+
+        # Validate Origin header on all state-changing requests
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = request.headers.get("Origin")
+            if origin and not _allowed_origin(origin):
+                _audit("origin_check", "denied", detail=f"Blocked origin={origin[:120]}")
+                return jsonify({"error": "Origin not allowed"}), 403
+
+        public_endpoints = {
+            "index",
+            "health",
+            "client_config",
+            "auth_status",
+            "login",
+            "receive_alert",
+            "static",
+        }
+        if request.endpoint in public_endpoints or request.path.startswith("/static/"):
+            return None
+
+        if not _is_authenticated():
+            return jsonify({"error": "Authentication required"}), 401
+
+        # Enforce CSRF token on authenticated state-changing requests
+        if config.AUTH_REQUIRED and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            expected_csrf = _current_csrf_token()
+            provided_csrf = request.headers.get("X-CSRF-Token", "")
+            if not expected_csrf or not _const_eq(provided_csrf, expected_csrf):
+                _audit("csrf_check", "denied", detail="Missing or invalid CSRF token")
+                return jsonify({"error": "Invalid or missing CSRF token"}), 403
+        return None
+
+    @flask_app.after_request
+    def add_security_headers(resp: Response) -> Response:
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        resp.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        if config.SESSION_COOKIE_SECURE:
+            resp.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            (
+                "default-src 'self'; "
+                "img-src 'self' data: blob:; "
+                "media-src 'self' blob:; "
+                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                "font-src 'self' https://fonts.gstatic.com; "
+                "script-src 'self' 'unsafe-inline'; "
+                "connect-src 'self'; "
+                "frame-ancestors 'none'; "
+                "object-src 'none'; "
+                "base-uri 'self'"
+            ),
+        )
+        if (
+            request.path.startswith("/api/")
+            or request.path.startswith("/footage/")
+        ):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    # ── JSON ERROR HANDLERS ──────────────────────────────────
+    @flask_app.errorhandler(400)
+    def handle_400(_err):
+        return jsonify({"error": "Bad request"}), 400
+
+    @flask_app.errorhandler(401)
+    def handle_401(_err):
+        return jsonify({"error": "Authentication required"}), 401
+
+    @flask_app.errorhandler(403)
+    def handle_403(_err):
+        return jsonify({"error": "Forbidden"}), 403
+
+    @flask_app.errorhandler(404)
+    def handle_404(_err):
+        return jsonify({"error": "Not found"}), 404
+
+    @flask_app.errorhandler(405)
+    def handle_405(_err):
+        return jsonify({"error": "Method not allowed"}), 405
+
+    @flask_app.errorhandler(413)
+    def handle_413(_err):
+        return jsonify({"error": f"Payload exceeds {config.MAX_UPLOAD_MB} MB limit"}), 413
+
+    @flask_app.errorhandler(500)
+    def handle_500(_err):
+        logger.exception("Unhandled internal server error on %s", request.path)
+        return jsonify({"error": "Internal server error"}), 500
+
+    # ── DASHBOARD ────────────────────────────────────────────
+    @flask_app.route("/")
+    def index():
+        return send_from_directory(flask_app.static_folder, "index.html")
+
+    @flask_app.route("/api/health", methods=["GET"])
+    def health():
+        if not _is_authenticated():
+            return jsonify({"status": "ok"})
+        return jsonify(
+            {
+                "status": "ok",
+                "app_name": config.APP_NAME,
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "database_ready": os.path.exists(config.DB_PATH),
+                "footage_ready": os.path.isdir(config.FOOTAGE_DIR),
+                "faces_ready": os.path.isdir(config.FACES_DIR),
+                "biometrics_enabled": config.BIOMETRICS_ENABLED,
+            }
+        )
+
+    @flask_app.route("/api/config", methods=["GET"])
+    def client_config():
+        authed = _is_authenticated()
+        payload: dict[str, object] = {
+            "app_name": config.APP_NAME,
+            "auth_required": config.AUTH_REQUIRED,
+            "authenticated": authed,
+            "biometrics_enabled": config.BIOMETRICS_ENABLED,
+        }
+        if authed:
+            camera_name = config.CAMERAS[0]["name"] if config.CAMERAS else "CAM-01"
+            payload["camera_name"] = camera_name
+            payload["stream_url"] = (
+                f"/api/stream/{urllib.parse.quote(camera_name, safe='')}"
+            )
+            payload["csrf_token"] = _current_csrf_token()
+        return jsonify(payload)
+
+    @flask_app.route("/api/auth/status", methods=["GET"])
+    def auth_status():
+        authed = _is_authenticated()
+        payload: dict[str, object] = {
+            "authenticated": authed,
+            "auth_required": config.AUTH_REQUIRED,
+        }
+        if authed:
+            payload["csrf_token"] = _current_csrf_token()
+        return jsonify(payload)
+
+    @flask_app.route("/api/auth/login", methods=["POST"])
+    def login():
+        ip = _client_ip()
+        retry_after = _login_limiter.retry_after(ip)
+        if retry_after > 0:
+            _audit("login", "rate_limited", detail=f"retry_after={retry_after}s")
+            resp = jsonify({"error": "Too many login attempts. Please wait and try again."})
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "JSON object required"}), 400
+        admin_id = str(data.get("admin_id", "")).strip()
+        password = str(data.get("password", ""))
+
+        if config.verify_admin_credentials(admin_id, password):
+            _login_limiter.clear(ip)
+            session.clear()
+            sess = db.create_session(admin_id or config.ADMIN_ID)
+            session["sid"] = sess["sid"]
+            session.permanent = True
+            _audit("login", "success", actor=sess["admin_id"])
+            return jsonify(
+                {
+                    "status": "ok",
+                    "authenticated": True,
+                    "csrf_token": sess["csrf_token"],
+                }
+            )
+
+        _login_limiter.record_failure(ip)
+        _audit("login", "failure", actor=admin_id or "unknown")
+        return jsonify({"error": "Invalid admin ID or password"}), 401
+
+    @flask_app.route("/api/auth/logout", methods=["POST"])
+    def logout():
+        sid = session.get("sid")
+        active = getattr(g, "active_session", None)
+        actor = active["admin_id"] if active else None
+        db.revoke_session(sid)
+        session.clear()
+        _audit("logout", "success", actor=actor)
+        return jsonify({"status": "logged_out"})
+
+    # ── AUTHENTICATED LIVE STREAM PROXY ──────────────────────
+    @flask_app.route("/api/stream/<path:cam_name>", methods=["GET"])
+    def proxy_live_stream(cam_name: str):
+        decoded_name = urllib.parse.unquote(cam_name).strip()
+        valid_cameras = {c["name"] for c in config.CAMERAS}
+        if decoded_name not in valid_cameras:
+            return jsonify({"error": "Camera not found"}), 404
+
+        if not _stream_semaphore.acquire(blocking=False):
+            return jsonify({"error": "Maximum concurrent stream viewers reached"}), 503
+
+        upstream_path = f"/video_feed/{urllib.parse.quote(decoded_name, safe='')}"
+        upstream_host = (
+            config.STREAM_HOST if config.STREAM_HOST in config.LOOPBACK_HOSTS else "127.0.0.1"
+        )
+        conn = http.client.HTTPConnection(upstream_host, config.STREAM_PORT, timeout=5)
+        try:
+            conn.request(
+                "GET",
+                upstream_path,
+                headers={"X-Stream-Token": config.STREAM_INTERNAL_TOKEN},
+            )
+            upstream = conn.getresponse()
+            if upstream.status != 200:
+                conn.close()
+                _stream_semaphore.release()
+                return jsonify({"error": "Camera stream unavailable"}), 503
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            _stream_semaphore.release()
+            return jsonify({"error": "Camera stream unavailable"}), 503
+
+        released = {"done": False}
+
+        def cleanup() -> None:
+            if released["done"]:
+                return
+            released["done"] = True
+            try:
+                conn.close()
+            finally:
+                _stream_semaphore.release()
+
+        def generate():
+            try:
+                while True:
+                    chunk = upstream.read(_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                cleanup()
+
+        resp = Response(
+            generate(),
+            mimetype="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.call_on_close(cleanup)
+        return resp
+
+    # ── ALERTS ───────────────────────────────────────────────
+    @flask_app.route("/api/alerts", methods=["GET"])
+    def get_alerts():
+        limit = _limit_arg("limit", 100)
+        severity = request.args.get("severity")
+        unacked = request.args.get("unacknowledged", "false").lower() == "true"
+        alerts = db.get_alerts(
+            limit=limit,
+            severity=severity,
+            unacknowledged_only=unacked,
+        )
+        return jsonify({"alerts": alerts, "count": len(alerts)})
+
+    @flask_app.route("/api/alert", methods=["POST"])
+    def receive_alert():
+        """Internal ingestion endpoint — disabled unless ENGINE_API_TOKEN is configured."""
+        if not config.ENGINE_API_TOKEN:
+            _audit("internal_alert", "denied", detail="ENGINE_API_TOKEN not configured")
+            return jsonify({"error": "Internal alert ingestion is disabled"}), 403
+
+        provided_token = request.headers.get("X-Engine-Token", "")
+        if not _const_eq(provided_token, config.ENGINE_API_TOKEN):
+            _audit("internal_alert", "denied", detail="Invalid X-Engine-Token")
+            return jsonify({"error": "Invalid engine token"}), 401
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "JSON object required"}), 400
+
+        raw_label = data.get("label")
+        if not isinstance(raw_label, str) or not raw_label.strip() or len(raw_label.strip()) > 80:
+            return jsonify({"error": "Invalid label"}), 400
+        label = raw_label.strip()
+
+        raw_cam = data.get("camera_name", "CAM-01")
+        if not isinstance(raw_cam, str) or not raw_cam.strip() or len(raw_cam.strip()) > 120:
+            return jsonify({"error": "Invalid camera_name"}), 400
+
+        raw_conf = data.get("confidence", 0)
+        try:
+            conf_val = float(raw_conf)
+            if not math.isfinite(conf_val) or conf_val < 0 or conf_val > 100:
+                return jsonify({"error": "Invalid confidence"}), 400
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid confidence"}), 400
+
+        severity = str(data.get("severity", "LOW")).strip().upper()
+        if severity not in config.VALID_SEVERITIES:
+            return jsonify({"error": "Invalid severity"}), 400
+
+        alert_type = str(data.get("type", "detection")).strip().lower()
+        if alert_type not in config.VALID_ALERT_TYPES:
+            return jsonify({"error": "Invalid alert type"}), 400
+
+        raw_person = data.get("person_name")
+        alert_id = db.insert_alert(
+            camera_name=raw_cam.strip(),
+            label=label,
+            confidence=conf_val,
+            alert_type=alert_type,
+            severity=severity,
+            person_name=raw_person if isinstance(raw_person, str) else None,
+        )
+        return jsonify({"status": "ok", "id": alert_id}), 201
+
+    @flask_app.route("/api/alerts/acknowledge/<int:alert_id>", methods=["POST"])
+    def acknowledge(alert_id: int):
+        updated = db.acknowledge_alert(alert_id)
+        if not updated:
+            return jsonify({"error": "Alert not found"}), 404
+        _audit("alert_acknowledge", "success", resource=f"/api/alerts/{alert_id}")
+        return jsonify({"status": "acknowledged", "id": alert_id})
+
+    @flask_app.route("/api/alerts/clear", methods=["POST"])
+    def clear_alerts():
+        deleted = db.clear_alerts()
+        _audit("alerts_clear", "success", detail=f"deleted={deleted}")
+        return jsonify({"status": "cleared", "deleted": deleted})
+
+    # ── AUDIT LOGS ───────────────────────────────────────────
+    @flask_app.route("/api/audit-logs", methods=["GET"])
+    def list_audit_logs():
+        limit = _limit_arg("limit", 100)
+        logs = db.get_audit_logs(limit=limit)
+        return jsonify({"logs": logs, "count": len(logs)})
+
+    # ── STATS & ANALYTICS ────────────────────────────────────
+    @flask_app.route("/api/stats", methods=["GET"])
+    def get_stats():
+        stats = db.get_stats()
+        stats["cameras_configured"] = len(config.CAMERAS)
+        stats["cameras_active"] = len(config.CAMERAS)
+        stats["server_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        stats["system_uptime"] = stats["server_time"]
+        stats["recording"] = bool(config.RECORD_ON_DETECTION or config.CONTINUOUS_RECORDING)
+        stats["email_alerts"] = config.EMAIL_ENABLED
+        return jsonify(stats)
+
+    @flask_app.route("/api/analytics", methods=["GET"])
+    def get_analytics():
+        days = request.args.get("days", 14, type=int)
+        return jsonify(db.get_analytics(days=days))
+
+    # ── FOOTAGE ──────────────────────────────────────────────
+    @flask_app.route("/api/footage", methods=["GET"])
+    def get_footage():
+        limit = _limit_arg("limit", 30)
+        footage = db.get_footage_list(limit=limit)
+        # Never expose raw server filesystem paths in list responses
+        sanitized = [
+            {
+                "id": item["id"],
+                "camera_name": item.get("camera_name"),
+                "filename": os.path.basename(item.get("filepath") or ""),
+                "trigger": item.get("trigger"),
+                "started_at": item.get("started_at"),
+                "ended_at": item.get("ended_at"),
+                "size_kb": item.get("size_kb", 0),
+            }
+            for item in footage
+        ]
+        return jsonify({"footage": sanitized, "count": len(sanitized)})
+
+    @flask_app.route("/footage/id/<int:footage_id>")
+    def stream_footage_by_id(footage_id: int):
+        footage = db.get_footage_by_id(footage_id)
+        if not footage:
+            return jsonify({"error": "Footage not found"}), 404
+
+        full_path, status = _resolve_within_status(
+            config.FOOTAGE_DIR, footage.get("filepath"), ALLOWED_VIDEO_EXTS
+        )
+        if status == "blocked":
+            _audit(
+                "footage_read",
+                "denied",
+                detail=f"Blocked out-of-bounds path for id={footage_id}",
+            )
+            return jsonify({"error": "Footage file not found"}), 404
+        if not full_path:
+            return jsonify({"error": "Footage file not found"}), 404
+
+        return _send_video_file(full_path)
+
+    @flask_app.route("/footage/stream/<int:footage_id>")
+    def stream_footage_mjpeg(footage_id: int):
+        footage = db.get_footage_by_id(footage_id)
+        if not footage:
+            return jsonify({"error": "Footage not found"}), 404
+
+        full_path = _safe_resolve_within(
+            config.FOOTAGE_DIR, footage.get("filepath"), ALLOWED_VIDEO_EXTS
+        )
+        if not full_path:
+            return jsonify({"error": "Footage file not found"}), 404
+
+        try:
+            import cv2
+        except ImportError:
+            return jsonify({"error": "OpenCV is required for fallback playback"}), 500
+
+        if not _stream_semaphore.acquire(blocking=False):
+            return jsonify({"error": "Maximum concurrent stream viewers reached"}), 503
+
+        released = {"done": False}
+        cap_holder: dict[str, object] = {"cap": None}
+
+        def cleanup() -> None:
+            if released["done"]:
+                return
+            released["done"] = True
+            try:
+                cap = cap_holder.get("cap")
+                if cap is not None:
+                    cap.release()
+            finally:
+                _stream_semaphore.release()
+
+        def generate():
+            try:
+                cap = cv2.VideoCapture(full_path)
+                cap_holder["cap"] = cap
+                raw_fps = cap.get(cv2.CAP_PROP_FPS)
+                fps = raw_fps if (raw_fps and not math.isnan(raw_fps) and raw_fps > 0) else 15.0
+                delay = min(max(1.0 / fps, 0.01), 0.2)
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    ok, buf = cv2.imencode(".jpg", frame)
+                    if not ok:
+                        continue
+                    yield (
+                        b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                        + buf.tobytes()
+                        + b"\r\n"
+                    )
+                    time.sleep(delay)
+            finally:
+                cleanup()
+
+        resp = Response(
+            generate(),
+            mimetype="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.call_on_close(cleanup)
+        return resp
+
+    @flask_app.route("/footage/<path:filename>")
+    def stream_footage(filename: str):
+        """Stream a recorded video clip strictly within FOOTAGE_DIR."""
+        full_path = _safe_resolve_within(config.FOOTAGE_DIR, filename, ALLOWED_VIDEO_EXTS)
+        if not full_path:
+            return jsonify({"error": "Video not found"}), 404
+        return _send_video_file(full_path)
+
+    @flask_app.route("/api/footage/<int:footage_id>", methods=["DELETE"])
+    def delete_footage(footage_id: int):
+        footage = db.get_footage_by_id(footage_id)
+        if not footage:
+            return jsonify({"error": "Not found"}), 404
+
+        full_path, status = _resolve_within_status(
+            config.FOOTAGE_DIR, footage.get("filepath"), ALLOWED_VIDEO_EXTS
+        )
+        file_deleted = False
+        if status == "ok" and full_path and os.path.isfile(full_path):
+            try:
+                os.remove(full_path)
+                file_deleted = True
+            except OSError:
+                logger.exception("Failed to delete footage file for id=%s", footage_id)
+                return jsonify({"error": "Could not delete footage file"}), 500
+        elif status == "blocked":
+            _audit(
+                "footage_delete",
+                "blocked_path",
+                detail=f"Skipped out-of-bounds file deletion for id={footage_id}",
+            )
+
+        db.delete_footage(footage_id)
+        _audit("footage_delete", "success", resource=f"/api/footage/{footage_id}")
+        return jsonify(
+            {
+                "status": "deleted",
+                "id": footage_id,
+                "file_deleted": file_deleted,
+            }
+        )
+
+    # ── FACE REGISTRY (GOVERNED & FAIL-CLOSED) ───────────────
+    @flask_app.route("/api/faces", methods=["GET"])
+    def list_faces():
+        limit = _limit_arg("limit", 200)
+        faces = db.get_known_faces(limit=limit)
+        sanitized = [
+            {
+                "id": f["id"],
+                "name": f["name"],
+                "added_on": f["added_on"],
+                "access_level": f["access_level"],
+            }
+            for f in faces
+        ]
+        return jsonify(
+            {
+                "faces": sanitized,
+                "count": len(sanitized),
+                "biometrics_enabled": config.BIOMETRICS_ENABLED,
+            }
+        )
+
+    @flask_app.route("/api/faces/register", methods=["POST"])
+    def register_face():
+        """Register a face only when biometrics governance is explicitly enabled."""
+        if not config.BIOMETRICS_ENABLED:
+            _audit("face_register", "denied", detail="Biometrics disabled by policy")
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "Biometric enrollment is disabled until consent, retention, "
+                            "and access-control requirements are reviewed and enabled."
+                        )
+                    }
+                ),
+                403,
+            )
+
+        if "name" not in request.form or "image" not in request.files:
+            return jsonify({"error": "name and image are required"}), 400
+
+        name = request.form["name"].strip()
+        if not _SAFE_NAME_RE.fullmatch(name):
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "Invalid name. Use 1-80 letters, digits, spaces, or _ . ' -"
+                        )
+                    }
+                ),
+                400,
+            )
+
+        access_level = (request.form.get("access_level") or "").strip().lower()
+        if access_level not in FACE_ACCESS_LEVELS:
+            return jsonify({"error": "Invalid access_level"}), 400
+
+        img_file = request.files["image"]
+        ext = os.path.splitext(secure_filename(img_file.filename or ""))[1].lower()
+        if ext not in ALLOWED_IMAGE_EXTS:
+            return jsonify({"error": "image must be .jpg, .jpeg, or .png"}), 400
+
+        try:
+            clean_bytes = _validate_and_reencode_face_image(img_file, ext)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        os.makedirs(config.FACES_DIR, exist_ok=True)
+        stored_filename = f"{uuid.uuid4().hex}{ext}"
+        save_path = os.path.join(config.FACES_DIR, stored_filename)
+        try:
+            with open(save_path, "wb") as fh:
+                fh.write(clean_bytes)
+            face_id, old_image_path = db.register_face(name, stored_filename, access_level)
+        except Exception:
+            if os.path.exists(save_path):
+                try:
+                    os.remove(save_path)
+                except OSError:
+                    pass
+            logger.exception("Failed to register face record")
+            return jsonify({"error": "Failed to save face record"}), 500
+
+        if old_image_path and old_image_path != stored_filename:
+            old_resolved = _safe_resolve_within(
+                config.FACES_DIR, old_image_path, ALLOWED_IMAGE_EXTS
+            )
+            if old_resolved and old_resolved != os.path.realpath(save_path):
+                try:
+                    os.remove(old_resolved)
+                except OSError:
+                    logger.warning("Could not clean up replaced face image for id=%s", face_id)
+
+        _audit(
+            "face_register",
+            "success",
+            resource=f"/api/faces/{face_id}",
+            detail=f"access_level={access_level}",
+        )
+        return (
+            jsonify(
+                {
+                    "status": "registered",
+                    "id": face_id,
+                    "name": name,
+                    "access_level": access_level,
+                }
+            ),
+            201,
+        )
+
+    @flask_app.route("/api/faces/<int:face_id>/access-level", methods=["PATCH", "POST"])
+    def update_face_access_level(face_id: int):
+        face = db.get_face_by_id(face_id)
+        if not face:
+            return jsonify({"error": "Not found"}), 404
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "JSON object required"}), 400
+        raw_level = data.get("access_level")
+        if not isinstance(raw_level, str):
+            return jsonify({"error": "Invalid access_level"}), 400
+        access_level = raw_level.strip().lower()
+        if access_level not in FACE_ACCESS_LEVELS:
+            return jsonify({"error": "Invalid access_level"}), 400
+
+        db.update_face_access_level(face_id, access_level)
+        _audit(
+            "face_update_access",
+            "success",
+            resource=f"/api/faces/{face_id}",
+            detail=f"access_level={access_level}",
+        )
+        return jsonify(
+            {
+                "status": "updated",
+                "id": face_id,
+                "access_level": access_level,
+            }
+        )
+
+    @flask_app.route("/api/faces/<int:face_id>", methods=["DELETE"])
+    def delete_face(face_id: int):
+        face = db.get_face_by_id(face_id)
+        if not face:
+            return jsonify({"error": "Not found"}), 404
+
+        image_deleted = False
+        resolved_image, status = _resolve_within_status(
+            config.FACES_DIR, face.get("image_path"), ALLOWED_IMAGE_EXTS
+        )
+        if status == "ok" and resolved_image and os.path.isfile(resolved_image):
+            try:
+                os.remove(resolved_image)
+                image_deleted = True
+            except OSError:
+                logger.exception("Failed to delete face image for id=%s", face_id)
+                return jsonify({"error": "Could not delete image file"}), 500
+        elif status == "blocked":
+            _audit(
+                "face_delete",
+                "blocked_path",
+                detail=f"Skipped out-of-bounds face image deletion for id={face_id}",
+            )
+
+        db.delete_face(face_id)
+        _audit("face_delete", "success", resource=f"/api/faces/{face_id}")
+        return jsonify(
+            {
+                "status": "deleted",
+                "id": face_id,
+                "image_deleted": image_deleted,
+            }
+        )
+
+    return flask_app
 
 
-@app.route("/footage/stream/<int:footage_id>")
-def stream_footage_mjpeg(footage_id):
-    footage = db.get_footage_by_id(footage_id)
-    if not footage:
-        abort(404)
+app = create_app()
 
-    full_path = _resolve_footage_path(footage["filepath"])
-    if not full_path:
-        abort(404)
+
+if __name__ == "__main__":
+    logger.info(
+        "Starting %s Backend Server on %s:%s",
+        config.APP_NAME,
+        config.FLASK_HOST,
+        config.FLASK_PORT,
+    )
+    print("=" * 58)
+    print(f"  {config.APP_NAME.upper()} BACKEND SERVER")
+    print(f"  Dashboard  : {config.DASHBOARD_PUBLIC_URL}")
+    print(f"  Admin ID   : {config.ADMIN_ID}")
+    if config.AUTH_REQUIRED:
+        if config.ADMIN_PASSWORD_IS_GENERATED:
+            print(
+                f"  Admin PW   : {config.ADMIN_PASSWORD}  "
+                "(temporary local password; set ADMIN_PASSWORD or ADMIN_PASSWORD_HASH in .env)"
+            )
+        else:
+            print("  Admin PW   : loaded from environment")
+    print(f"  Biometrics : {'ENABLED' if config.BIOMETRICS_ENABLED else 'DISABLED (default)'}")
+    print(f"  DB path    : {config.DB_PATH}")
+    print("=" * 58)
 
     try:
-        import cv2
-        import time
+        from waitress import serve
+
+        serve(app, host=config.FLASK_HOST, port=config.FLASK_PORT, threads=8)
     except ImportError:
-        return jsonify({"error": "OpenCV is required for fallback playback"}), 500
-
-    def generate():
-        cap = cv2.VideoCapture(full_path)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 15
-        delay = min(max(1.0 / fps, 0.01), 0.2)
-        try:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                ok, buf = cv2.imencode(".jpg", frame)
-                if not ok:
-                    continue
-                yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" +
-                       buf.tobytes() + b"\r\n")
-                time.sleep(delay)
-        finally:
-            cap.release()
-
-    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
-
-
-@app.route("/footage/<path:filename>")
-def stream_footage(filename):
-    """Stream a recorded video clip — handles spaces and E drive paths."""
-    full_path = _resolve_footage_path(filename, allow_absolute=False)
-
-    if not full_path:
-        return f"<h3>Video not found</h3><p>Looking for: {filename}</p>" \
-               f"<p>Check the configured footage folder exists.</p>", 404
-
-    return _send_video_file(full_path)
-
-@app.route("/api/footage/open/<int:footage_id>")
-def open_footage_folder(footage_id):
-    """Return the full file path so browser can show it."""
-    footage = db.get_footage_by_id(footage_id)
-    if not footage:
-        return jsonify({"error": "Not found"}), 404
-    full_path = _resolve_footage_path(footage["filepath"])
-    return jsonify({
-        "path": footage["filepath"],
-        "resolved_path": full_path,
-        "exists": bool(full_path and os.path.exists(full_path)),
-    })
-
-
-@app.route("/api/footage/<int:footage_id>", methods=["DELETE"])
-def delete_footage(footage_id):
-    footage = db.get_footage_by_id(footage_id)
-    if not footage:
-        return jsonify({"error": "Not found"}), 404
-
-    full_path = _resolve_footage_path(footage["filepath"])
-    file_deleted = False
-    if full_path and os.path.exists(full_path):
-        try:
-            os.remove(full_path)
-            file_deleted = True
-        except OSError as e:
-            return jsonify({"error": f"Could not delete file: {e}"}), 500
-
-    db.delete_footage(footage_id)
-    return jsonify({
-        "status": "deleted",
-        "id": footage_id,
-        "file_deleted": file_deleted
-    })
-
-
-# ── FACE REGISTRY ────────────────────────────────────────────
-@app.route("/api/faces", methods=["GET"])
-def list_faces():
-    faces = db.get_known_faces()
-    return jsonify({"faces": faces, "count": len(faces)})
-
-
-@app.route("/api/faces/register", methods=["POST"])
-def register_face():
-    """
-    Register a new known face.
-    Send multipart/form-data with:
-      - name (text)
-      - image (file)
-      - access_level (text, optional: authorized, watchlist, criminal, banned, suspicious)
-    """
-    if "name" not in request.form or "image" not in request.files:
-        return jsonify({"error": "name and image required"}), 400
-
-    name         = request.form["name"].strip()
-    access_level = request.form.get("access_level", "authorized")
-    img_file     = request.files["image"]
-
-    if not name:
-        return jsonify({"error": "name required"}), 400
-    if access_level not in FACE_ACCESS_LEVELS:
-        access_level = "authorized"
-
-    ext = os.path.splitext(secure_filename(img_file.filename or ""))[1].lower()
-    if ext not in (".jpg", ".jpeg", ".png"):
-        return jsonify({"error": "image must be .jpg, .jpeg, or .png"}), 400
-
-    safe_name = "".join(c for c in name if c.isalnum() or c in "_ -").strip()
-    if not safe_name:
-        return jsonify({"error": "invalid name"}), 400
-
-    filename  = f"{safe_name}{ext}"
-    save_path = os.path.join(config.FACES_DIR, filename)
-    os.makedirs(config.FACES_DIR, exist_ok=True)
-    img_file.save(save_path)
-
-    db.register_face(name, save_path, access_level)
-
-    return jsonify({
-        "status": "registered",
-        "name": name,
-        "path": save_path
-    }), 201
-
-
-@app.route("/api/faces/<int:face_id>/access-level", methods=["PATCH", "POST"])
-def update_face_access_level(face_id):
-    face = db.get_face_by_id(face_id)
-    if not face:
-        return jsonify({"error": "Not found"}), 404
-
-    data = request.get_json(silent=True) or {}
-    access_level = (data.get("access_level") or "").strip().lower()
-    if access_level not in FACE_ACCESS_LEVELS:
-        return jsonify({"error": "invalid access_level"}), 400
-
-    db.update_face_access_level(face_id, access_level)
-    return jsonify({
-        "status": "updated",
-        "id": face_id,
-        "access_level": access_level,
-    })
-
-
-@app.route("/api/faces/<int:face_id>", methods=["DELETE"])
-def delete_face(face_id):
-    face = db.get_face_by_id(face_id)
-    if not face:
-        return jsonify({"error": "Not found"}), 404
-
-    image_deleted = False
-    image_path = face.get("image_path")
-    if image_path and os.path.exists(image_path):
-        try:
-            os.remove(image_path)
-            image_deleted = True
-        except OSError as e:
-            return jsonify({"error": f"Could not delete image: {e}"}), 500
-
-    db.delete_face(face_id)
-    return jsonify({
-        "status": "deleted",
-        "id": face_id,
-        "image_deleted": image_deleted
-    })
-
-
-# ── RUN ──────────────────────────────────────────────────────
-if __name__ == "__main__":
-    print("=" * 55)
-    print("  SENTINEL·AI BACKEND SERVER")
-    print(f"  Dashboard : {config.DASHBOARD_PUBLIC_URL}")
-    print(f"  Admin ID  : {config.ADMIN_ID}")
-    if config.AUTH_REQUIRED:
-        if getattr(config, "ADMIN_PASSWORD_IS_GENERATED", False):
-            print(f"  Admin PW  : {config.ADMIN_PASSWORD}  (temporary; set ADMIN_PASSWORD in .env)")
-        else:
-            print("  Admin PW  : loaded from .env/environment")
-    print(f"  DB path   : {config.DB_PATH}")
-    print(f"  Footage   : {config.FOOTAGE_DIR}")
-    print("=" * 55)
-    app.run(
-        host  = config.FLASK_HOST,
-        port  = config.FLASK_PORT,
-        debug = config.FLASK_DEBUG,
-        threaded = True
-    )
+        app.run(
+            host=config.FLASK_HOST,
+            port=config.FLASK_PORT,
+            debug=False,
+            threaded=True,
+        )

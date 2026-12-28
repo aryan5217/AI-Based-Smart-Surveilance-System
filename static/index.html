@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>OmniEye — Smart Surveillance</title>
+<title>Sentinel AI — Smart Surveillance</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
 <style>
 /* Login gate */
@@ -1049,9 +1049,9 @@ body{
 <section class="login-screen" id="login-screen">
   <form class="login-card" onsubmit="return loginAdmin(event)">
     <div class="login-brand">
-      <div class="login-mark">OE</div>
+      <div class="login-mark">SA</div>
       <div>
-        <div class="login-name">OmniEye</div>
+        <div class="login-name">Sentinel AI</div>
         <div class="login-sub">Admin access</div>
       </div>
     </div>
@@ -1072,9 +1072,9 @@ body{
 <!-- ══ SIDEBAR ══ -->
 <aside class="sidebar">
   <div class="brand">
-    <div class="brand-logo">👁</div>
+    <div class="brand-logo">SA</div>
     <div>
-      <div class="brand-text">Omni<span>Eye</span></div>
+      <div class="brand-text">Sentinel <span>AI</span></div>
       <div class="brand-version">Smart Surveillance</div>
     </div>
   </div>
@@ -1136,7 +1136,7 @@ body{
   <!-- Top bar -->
   <header class="topbar">
     <div class="topbar-left">
-      <div class="page-breadcrumb">OmniEye / <span id="page-crumb">Dashboard</span></div>
+      <div class="page-breadcrumb">Sentinel AI / <span id="page-crumb">Dashboard</span></div>
     </div>
     <div class="topbar-right">
       <button class="logout-btn" onclick="logoutAdmin()">Logout</button>
@@ -1430,24 +1430,46 @@ body{
 
 <script>
 const API=window.location.origin;
-const CAMERA_ACTIVE_KEY='omnieye_cam01_active';
+const CAMERA_ACTIVE_KEY='sentinel_ai_cam01_active';
 let CLIENT_CONFIG={
+  app_name:'Sentinel AI',
   auth_required:true,
   authenticated:false,
+  biometrics_enabled:false,
+  csrf_token:'',
   camera_name:'CAM-01 Main Entrance',
-  stream_url:'http://127.0.0.1:8080/video_feed/CAM-01%20Main%20Entrance'
+  stream_url:''
 };
-let CAM_STREAM_URL=CLIENT_CONFIG.stream_url;
+let CAM_STREAM_URL='';
 let _retry=0;
 let _footageNames={};
 let _cameraStreamOnline=false;
+
+const VALID_SEVERITIES=new Set(['CRITICAL','HIGH','MEDIUM','LOW']);
+function escapeHtml(value){
+  return String(value??'')
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
+}
+function safeSeverity(value){
+  const s=String(value||'LOW').toUpperCase();
+  return VALID_SEVERITIES.has(s)?s:'LOW';
+}
 
 function isAdminAuthed(){
   return CLIENT_CONFIG.authenticated===true;
 }
 
 async function apiRequest(path,options={}){
-  return fetch(API+path,{credentials:'same-origin',...options});
+  const method=(options.method||'GET').toUpperCase();
+  const headers={...(options.headers||{})};
+  if(['POST','PUT','PATCH','DELETE'].includes(method)&&CLIENT_CONFIG.csrf_token){
+    headers['X-CSRF-Token']=CLIENT_CONFIG.csrf_token;
+  }
+  return fetch(API+path,{credentials:'same-origin',...options,headers});
 }
 
 async function apiJson(path,options={}){
@@ -1463,14 +1485,48 @@ async function loadClientConfig(){
   try{
     const d=await apiJson('/api/config');
     CLIENT_CONFIG={...CLIENT_CONFIG,...d};
-    CAM_STREAM_URL=CLIENT_CONFIG.stream_url||CAM_STREAM_URL;
+    CAM_STREAM_URL=CLIENT_CONFIG.stream_url||'';
     const panelTitle=document.getElementById('camera-panel-title');
     const controlName=document.getElementById('camera-control-name');
     const controlSource=document.getElementById('camera-control-source');
-    if(panelTitle) panelTitle.textContent=CLIENT_CONFIG.camera_name;
-    if(controlName) controlName.textContent=CLIENT_CONFIG.camera_name;
-    if(controlSource) controlSource.textContent='Source: '+CAM_STREAM_URL;
+    if(panelTitle&&CLIENT_CONFIG.camera_name) panelTitle.textContent=CLIENT_CONFIG.camera_name;
+    if(controlName&&CLIENT_CONFIG.camera_name) controlName.textContent=CLIENT_CONFIG.camera_name;
+    if(controlSource) controlSource.textContent=CAM_STREAM_URL?('Source: '+CAM_STREAM_URL):'Source: sign in required';
+    syncBiometricsGate();
   }catch(e){}
+}
+
+function syncBiometricsGate(){
+  const enabled=CLIENT_CONFIG.biometrics_enabled===true;
+  const regBtn=document.querySelector('.reg-card .primary-btn');
+  const msg=document.getElementById('face-msg');
+  if(regBtn) regBtn.disabled=!enabled;
+  if(msg&&!enabled){
+    msg.textContent='Biometric enrollment is disabled by default pending privacy, consent, and retention review.';
+    msg.style.background='var(--amber-glow)';
+    msg.style.color='var(--amber)';
+    msg.style.display='block';
+  }
+}
+
+function clearProtectedDom(){
+  _footageNames={};
+  _cameraStreamOnline=false;
+  const img=document.getElementById('cam-img');
+  if(img){ img.removeAttribute('src'); img.style.display='none'; }
+  closeVid();
+  ['s-total','s-crit','s-persons','s-unacked'].forEach(id=>{
+    const el=document.getElementById(id);
+    if(el) el.textContent='0';
+  });
+  const feed=document.getElementById('alert-feed');
+  if(feed) feed.innerHTML='';
+  const tb=document.getElementById('alerts-tbody');
+  if(tb) tb.innerHTML='';
+  const ftb=document.getElementById('footage-tbody');
+  if(ftb) ftb.innerHTML='';
+  const fg=document.getElementById('face-grid');
+  if(fg) fg.innerHTML='';
 }
 
 function setAuthState(authed){
@@ -1480,6 +1536,9 @@ function setAuthState(authed){
     loadAlerts();
     loadStats();
   }else{
+    CLIENT_CONFIG.csrf_token='';
+    CAM_STREAM_URL='';
+    clearProtectedDom();
     setTimeout(()=>document.getElementById('admin-id')?.focus(),50);
   }
 }
@@ -1495,16 +1554,21 @@ async function loginAdmin(e){
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({admin_id:id,password:pass})
     });
-    if(!r.ok) throw new Error('login failed');
-    const d=await r.json();
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(d.error||'Invalid admin ID or password.');
     CLIENT_CONFIG.authenticated=!!d.authenticated;
+    CLIENT_CONFIG.csrf_token=d.csrf_token||'';
     document.getElementById('admin-pass').value='';
     if(err) err.style.display='none';
+    await loadClientConfig();
     setAuthState(true);
-    if(isCameraActive()) retryCam();
+    if(isCameraActive()&&CAM_STREAM_URL) retryCam();
     return false;
-  }catch(e){
-    if(err) err.style.display='block';
+  }catch(ex){
+    if(err){
+      err.textContent=ex.message||'Invalid admin ID or password.';
+      err.style.display='block';
+    }
     return false;
   }
 }
@@ -1612,6 +1676,7 @@ function retryCam(){
     setCameraActive(false);
     return;
   }
+  if(!CAM_STREAM_URL) return;
   _cameraStreamOnline=false;
   syncCameraControls();
   _retry++;
@@ -1626,18 +1691,23 @@ function retryCam(){
 const EM={person:'👤',motion:'〰️',knife:'🔪',scissors:'✂️',
   'baseball bat':'🏏',bottle:'🍾',intruder:'🚨',plate:'🚗',
   criminal:'🚨',banned:'⛔',suspicious:'⚠️',watchlist:'⚠️'};
-const em=l=>EM[l?.toLowerCase()]||'◎';
+const em=l=>{
+  const key=String(l||'').toLowerCase();
+  return Object.prototype.hasOwnProperty.call(EM,key)?EM[key]:'◎';
+};
 
 function renderBarChart(id,labels,values,cls='',suffix=''){
   const el=document.getElementById(id);
   if(!el) return;
   const max=Math.max(...values,1);
+  const safeCls=['','harm','unknown','uptime'].includes(cls)?cls:'';
   el.innerHTML=values.map((v,i)=>{
-    const h=Math.max(3,Math.round((v/max)*145));
-    const label=(labels[i]||'').slice(5).replace('-','/');
-    const title=`${labels[i]}: ${v}${suffix}`;
+    const num=Number(v)||0;
+    const h=Math.max(3,Math.round((num/max)*145));
+    const label=escapeHtml(String(labels[i]||'').slice(5).replace('-','/'));
+    const title=escapeHtml(`${labels[i]||''}: ${num}${suffix}`);
     return `<div class="bar-wrap" title="${title}">
-      <div class="bar ${cls}" style="height:${h}px"></div>
+      <div class="bar ${safeCls}" style="height:${h}px"></div>
       <div class="bar-label">${label}</div>
     </div>`;
   }).join('');
@@ -1684,19 +1754,28 @@ async function loadAlerts(){
       </div>`;
       return;
     }
-    el.innerHTML=d.alerts.map(a=>`
-      <div class="alert-row ${a.severity}" onclick="ackAlert(${a.id},this)">
+    el.innerHTML=d.alerts.map(a=>{
+      const sev=safeSeverity(a.severity);
+      const idNum=Number(a.id)||0;
+      const lbl=escapeHtml(a.label);
+      const cam=escapeHtml(a.camera_name);
+      const conf=escapeHtml(a.confidence);
+      const ts=escapeHtml(String(a.timestamp||'').slice(11));
+      const person=a.person_name&&a.person_name!==a.label
+        ?`<div class="alert-sub" style="color:var(--blue)">ID: ${escapeHtml(a.person_name)}</div>`:'';
+      return `
+      <div class="alert-row ${sev}" onclick="ackAlert(${idNum},this)">
         <div class="alert-emoji">${em(a.label)}</div>
         <div class="alert-body">
           <div class="alert-top-row">
-            <span class="alert-name">${a.label}</span>
-            <span class="sev-pill sp-${a.severity}">${a.severity}</span>
+            <span class="alert-name">${lbl}</span>
+            <span class="sev-pill sp-${sev}">${sev}</span>
           </div>
-          <div class="alert-sub">${a.camera_name} · ${a.confidence}% · ${a.timestamp.slice(11)}</div>
-          ${a.person_name&&a.person_name!==a.label
-            ?`<div class="alert-sub" style="color:var(--blue)">ID: ${a.person_name}</div>`:''}
+          <div class="alert-sub">${cam} · ${conf}% · ${ts}</div>
+          ${person}
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }catch(e){}
 }
 
@@ -1709,20 +1788,24 @@ async function loadAllAlerts(){
       tb.innerHTML=`<tr><td colspan="7" class="tbl-empty">No alerts recorded yet.</td></tr>`;
       return;
     }
-    tb.innerHTML=d.alerts.map(a=>`<tr>
-      <td><span class="sev-pill sp-${a.severity}">${a.severity}</span></td>
-      <td style="color:var(--muted)">${a.camera_name}</td>
-      <td>${em(a.label)} ${a.label}</td>
-      <td style="color:var(--blue)">${a.confidence}%</td>
-      <td style="color:var(--muted2)">${a.person_name||a.plate_text||'—'}</td>
-      <td style="color:var(--muted);font-family:var(--mono);font-size:11px">${a.timestamp}</td>
+    tb.innerHTML=d.alerts.map(a=>{
+      const sev=safeSeverity(a.severity);
+      const idNum=Number(a.id)||0;
+      return `<tr>
+      <td><span class="sev-pill sp-${sev}">${sev}</span></td>
+      <td style="color:var(--muted)">${escapeHtml(a.camera_name)}</td>
+      <td>${em(a.label)} ${escapeHtml(a.label)}</td>
+      <td style="color:var(--blue)">${escapeHtml(a.confidence)}%</td>
+      <td style="color:var(--muted2)">${escapeHtml(a.person_name||a.plate_text||'—')}</td>
+      <td style="color:var(--muted);font-family:var(--mono);font-size:11px">${escapeHtml(a.timestamp)}</td>
       <td>
-        <button class="ghost-btn" onclick="ackAlert(${a.id},this)"
+        <button class="ghost-btn" onclick="ackAlert(${idNum},this)"
           style="font-size:11px;padding:3px 10px">
           ${a.acknowledged?'✓ Done':'Ack'}
         </button>
       </td>
-    </tr>`).join('');
+    </tr>`;
+    }).join('');
   }catch(e){}
 }
 
@@ -1753,20 +1836,21 @@ async function loadFootage(){
     }
     _footageNames={};
     tb.innerHTML=d.footage.map(f=>{
-      const fn=f.filepath.split(/[/\\]/).pop();
-      _footageNames[f.id]=fn;
+      const idNum=Number(f.id)||0;
+      const fn=String(f.filename||f.filepath||'').split(/[/\\]/).pop();
+      _footageNames[idNum]=fn;
       return `<tr>
-        <td style="color:var(--muted)">${f.id}</td>
-        <td>${f.camera_name||'—'}</td>
-        <td><span class="sev-pill sp-HIGH">${f.trigger||'auto'}</span></td>
-        <td style="color:var(--muted);font-family:var(--mono);font-size:11px">${f.started_at||'—'}</td>
-        <td style="color:var(--blue)">${f.size_kb} KB</td>
+        <td style="color:var(--muted)">${idNum}</td>
+        <td>${escapeHtml(f.camera_name||'—')}</td>
+        <td><span class="sev-pill sp-HIGH">${escapeHtml(f.trigger||'auto')}</span></td>
+        <td style="color:var(--muted);font-family:var(--mono);font-size:11px">${escapeHtml(f.started_at||'—')}</td>
+        <td style="color:var(--blue)">${escapeHtml(f.size_kb)} KB</td>
         <td>
           <div class="btn-group">
-            <button class="ghost-btn" style="font-size:11px" onclick="playVid(${f.id})">
+            <button class="ghost-btn" style="font-size:11px" onclick="playVid(${idNum})">
               &#9658; Play
             </button>
-            <button class="ghost-btn danger" style="font-size:11px" onclick="deleteFootage(${f.id})">
+            <button class="ghost-btn danger" style="font-size:11px" onclick="deleteFootage(${idNum})">
               Delete
             </button>
           </div>
@@ -1817,25 +1901,28 @@ async function loadFaces(){
       g.innerHTML=`<div style="color:var(--muted);font-size:13px">No faces registered yet.</div>`;
       return;
     }
-    g.innerHTML=d.faces.map(f=>`
+    g.innerHTML=d.faces.map(f=>{
+      const idNum=Number(f.id)||0;
+      return `
       <div class="face-card">
         <div class="face-av">👤</div>
-        <div class="face-name">${f.name}</div>
+        <div class="face-name">${escapeHtml(f.name)}</div>
         <span class="face-badge ${faceBadgeClass(f.access_level)}">
-          ${f.access_level||'authorized'}
+          ${escapeHtml(f.access_level||'authorized')}
         </span>
         <div style="font-size:10px;color:var(--muted);margin-top:6px;font-family:var(--mono)">
-          ${(f.added_on||'').slice(0,10)}
+          ${escapeHtml((f.added_on||'').slice(0,10))}
         </div>
         <select class="form-input" style="margin-top:10px;font-size:11px;padding:6px 8px"
-          onchange="updateFaceLevel(${f.id},this.value)">
+          onchange="updateFaceLevel(${idNum},this.value)">
           ${faceLevelOptions(f.access_level)}
         </select>
         <button class="ghost-btn danger" style="margin-top:10px;font-size:11px;padding:4px 10px"
-          onclick="deleteFace(${f.id})">
+          onclick="deleteFace(${idNum})">
           Remove
         </button>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }catch(e){}
 }
 
@@ -1954,7 +2041,11 @@ function playVid(id){
   document.getElementById('vid-title').textContent=name;
   modal.style.display='flex';
   player.onerror=()=>showStreamFallback(id,'This older clip was saved with a browser-incompatible codec. New recordings will use H.264 or WebM when OpenCV supports it.');
-  player.innerHTML=`<source src="${url}" type="${footageMime(name)}">`;
+  player.replaceChildren();
+  const srcEl=document.createElement('source');
+  srcEl.src=url;
+  srcEl.type=footageMime(name);
+  player.appendChild(srcEl);
   player.load();
   player.play().catch(e=>{
     if(e.name==='NotSupportedError'){
