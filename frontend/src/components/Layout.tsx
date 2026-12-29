@@ -6,15 +6,18 @@ import {
   BellRing,
   Camera,
   Film,
+  FlaskConical,
   LayoutDashboard,
   LogOut,
   Menu,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Scan,
   Settings,
   Shield,
   Sun,
+  Users,
   Video,
   X,
 } from 'lucide-react';
@@ -30,12 +33,14 @@ interface NavEntry {
   icon: typeof LayoutDashboard;
   end?: boolean;
   showBadge?: boolean;
+  adminOnly?: boolean;
 }
 
 const OPERATIONS_NAV: NavEntry[] = [
   { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
   { to: '/live', label: 'Live monitoring', icon: Video },
   { to: '/cameras', label: 'Cameras', icon: Camera },
+  { to: '/zones', label: 'Zones & masks', icon: Scan },
   { to: '/alerts', label: 'Alerts', icon: BellRing, showBadge: true },
   { to: '/recordings', label: 'Recordings', icon: Film },
 ];
@@ -43,6 +48,8 @@ const OPERATIONS_NAV: NavEntry[] = [
 const SYSTEM_NAV: NavEntry[] = [
   { to: '/analytics', label: 'Analytics', icon: BarChart3 },
   { to: '/health', label: 'System health', icon: Activity },
+  { to: '/users', label: 'Users & RBAC', icon: Users, adminOnly: true },
+  { to: '/demo', label: 'Demo mode', icon: FlaskConical },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
@@ -50,15 +57,18 @@ const ROUTE_TITLES: Record<string, string> = {
   '/': 'Overview',
   '/live': 'Live monitoring',
   '/cameras': 'Cameras',
+  '/zones': 'Detection zones and privacy masks',
   '/alerts': 'Alerts and incidents',
   '/recordings': 'Recording library',
   '/analytics': 'Analytics and reporting',
   '/health': 'System health',
+  '/users': 'Users and access control',
+  '/demo': 'Isolated demonstration mode',
   '/settings': 'Settings and governance',
 };
 
 export function Layout() {
-  const { config, logout } = useAuth();
+  const { config, user, role, isAdmin, logout } = useAuth();
   const { connectionState, unreadCount } = useEvents();
   const { mode, toggleMode } = useTheme();
   const location = useLocation();
@@ -71,12 +81,17 @@ export function Layout() {
   );
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const closeDrawerBtnRef = useRef<HTMLButtonElement>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 60rem)');
-    const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
-    setIsMobile(mq.matches);
+    const onChange = (event: MediaQueryListEvent) => {
+      setIsMobile(event.matches);
+      if (!event.matches) {
+        setMobileOpen(false);
+      }
+    };
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
@@ -94,6 +109,22 @@ export function Layout() {
       if (event.key === 'Escape') {
         setMobileOpen(false);
         menuBtnRef.current?.focus();
+        return;
+      }
+      if (event.key === 'Tab' && sidebarRef.current) {
+        const focusables = sidebarRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     document.addEventListener('keydown', onKeyDown);
@@ -129,10 +160,13 @@ export function Layout() {
       ) : null}
 
       <aside
+        ref={sidebarRef}
         id="primary-sidebar"
         className={`sidebar${collapsed ? ' sidebar--collapsed' : ''}${
           mobileOpen ? ' sidebar--mobile-open' : ''
         }`}
+        role={isMobile && mobileOpen ? 'dialog' : undefined}
+        aria-modal={isMobile && mobileOpen ? true : undefined}
         aria-label="Primary navigation"
         inert={isMobile && !mobileOpen}
       >
@@ -201,7 +235,7 @@ export function Layout() {
 
           <div className="sidebar__group">
             <span className="sidebar__group-label">Diagnostics</span>
-            {SYSTEM_NAV.map((item) => {
+            {SYSTEM_NAV.filter((item) => !item.adminOnly || isAdmin).map((item) => {
               const Icon = item.icon;
               return (
                 <NavLink
@@ -232,7 +266,7 @@ export function Layout() {
         </div>
       </aside>
 
-      <div className="app-main-col">
+      <div className="app-main-col" inert={isMobile && mobileOpen}>
         <header className="topbar">
           <div className="topbar__left">
             <button
@@ -250,6 +284,15 @@ export function Layout() {
           </div>
 
           <div className="topbar__right">
+            {user?.username ? (
+              <span className="topbar__role-chip">
+                <StatusChip
+                  tone={role === 'admin' ? 'info' : role === 'operator' ? 'warning' : 'neutral'}
+                  label={`${user.username} (${role})`}
+                />
+              </span>
+            ) : null}
+
             <span role="status" aria-live="polite">
               <StatusChip tone={sseTone} label={sseLabel} liveDot={connectionState === 'live'} />
             </span>

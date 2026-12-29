@@ -1,15 +1,44 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Check, Eye, Film, RefreshCw, Trash2 } from 'lucide-react';
-import { alertSnapshotUrl, api, footageVideoUrl } from '../api/client';
+import {
+  Check,
+  CheckCheck,
+  Download,
+  Eye,
+  Film,
+  MessageSquarePlus,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
+import { alertSnapshotUrl, alertsExportUrl, api, footageVideoUrl } from '../api/client';
 import { Modal } from '../components/Modal';
 import { StatusChip, severityLabel, severityTone } from '../components/StatusChip';
+import { useAuth } from '../context/AuthContext';
 import { useEvents } from '../context/EventsContext';
-import type { AlertItem, CameraItem } from '../types/api';
+import type { AlertHistoryItem, AlertItem, AlertStatus, CameraItem } from '../types/api';
 
 const PAGE_SIZE = 20;
 
+function resolvedStatus(alert: AlertItem): AlertStatus {
+  if (alert.status === 'resolved') return 'resolved';
+  if (alert.status === 'acknowledged' || Boolean(alert.acknowledged)) return 'acknowledged';
+  return 'new';
+}
+
+function statusChipTone(status: AlertStatus): 'warning' | 'neutral' | 'success' {
+  if (status === 'resolved') return 'success';
+  if (status === 'acknowledged') return 'neutral';
+  return 'warning';
+}
+
+function statusChipLabel(status: AlertStatus): string {
+  if (status === 'resolved') return 'Resolved';
+  if (status === 'acknowledged') return 'Acknowledged';
+  return 'New';
+}
+
 export function AlertsPage() {
+  const { isAdmin, canOperate } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const { lastAlertEvent, lastAcknowledgedId, markAlertAcknowledged, refreshUnreadAlerts } =
     useEvents();
@@ -19,6 +48,7 @@ export function AlertsPage() {
   const severity = searchParams.get('severity') ?? '';
   const camera = searchParams.get('camera') ?? '';
   const alertType = searchParams.get('type') ?? '';
+  const statusFilter = searchParams.get('status') ?? '';
   const unackedOnly = searchParams.get('unacknowledged') === 'true';
   const offset = Math.max(0, Number.parseInt(searchParams.get('offset') ?? '0', 10) || 0);
 
@@ -28,11 +58,21 @@ export function AlertsPage() {
   const [cameras, setCameras] = useState<CameraItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [ackBusyId, setAckBusyId] = useState<number | null>(null);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+
   const [selectedAlert, setSelectedAlert] = useState<AlertItem | null>(null);
+  const [history, setHistory] = useState<AlertHistoryItem[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [noteInput, setNoteInput] = useState('');
+  const [noteBusy, setNoteBusy] = useState(false);
   const [snapshotFailed, setSnapshotFailed] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const activeAlertIdRef = useRef<number | null>(null);
 
   const updateParam = (key: string, value: string) => {
     const next = new URLSearchParams(searchParams);
@@ -56,6 +96,7 @@ export function AlertsPage() {
             limit: PAGE_SIZE,
             offset,
             severity: severity || undefined,
+            status: statusFilter || undefined,
             camera: camera || undefined,
             type: alertType || undefined,
             search: search || undefined,
@@ -66,14 +107,15 @@ export function AlertsPage() {
         setAlerts(res.alerts);
         setTotal(res.total);
         setHasMore(res.has_more);
+        setSelectedIds([]);
       } catch (err) {
-        if ((err as Error).name === 'AbortError') return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setError(err instanceof Error ? err.message : 'Unable to load alerts');
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) setLoading(false);
       }
     },
-    [offset, severity, camera, alertType, search, unackedOnly],
+    [offset, severity, statusFilter, camera, alertType, search, unackedOnly],
   );
 
   useEffect(() => {
@@ -94,33 +136,130 @@ export function AlertsPage() {
   useEffect(() => {
     if (!lastAlertEvent || lastAlertEvent.id === initialLastAlertIdRef.current) return;
     initialLastAlertIdRef.current = lastAlertEvent.id;
-    if (offset === 0 && !search && !severity && !camera && !alertType) {
+    if (offset === 0 && !search && !severity && !camera && !alertType && !statusFilter) {
       void loadAlerts();
     }
-  }, [lastAlertEvent, offset, search, severity, camera, alertType, loadAlerts]);
+  }, [lastAlertEvent, offset, search, severity, camera, alertType, statusFilter, loadAlerts]);
 
   useEffect(() => {
     if (lastAcknowledgedId === null) return;
     setAlerts((prev) =>
-      prev.map((item) => (item.id === lastAcknowledgedId ? { ...item, acknowledged: 1 } : item)),
+      prev.map((item) =>
+        item.id === lastAcknowledgedId
+          ? { ...item, acknowledged: 1, status: item.status === 'resolved' ? 'resolved' : 'acknowledged' }
+          : item,
+      ),
+    );
+    setSelectedAlert((prev) =>
+      prev && prev.id === lastAcknowledgedId
+        ? { ...prev, acknowledged: 1, status: prev.status === 'resolved' ? 'resolved' : 'acknowledged' }
+        : prev,
     );
   }, [lastAcknowledgedId]);
 
-  const handleAcknowledge = async (alertId: number) => {
-    setAckBusyId(alertId);
+  const openInspect = async (alert: AlertItem) => {
+    activeAlertIdRef.current = alert.id;
+    setSnapshotFailed(false);
+    setSelectedAlert(alert);
+    setNoteInput('');
+    setModalError(null);
+    setHistoryError(null);
+    setHistory([]);
     try {
-      await api.acknowledgeAlert(alertId);
-      setAlerts((prev) =>
-        prev.map((item) => (item.id === alertId ? { ...item, acknowledged: 1 } : item)),
-      );
-      if (selectedAlert?.id === alertId) {
-        setSelectedAlert({ ...selectedAlert, acknowledged: 1 });
+      const res = await api.getAlertHistory(alert.id);
+      if (activeAlertIdRef.current === alert.id) {
+        setHistory(Array.isArray(res.history) ? res.history : []);
       }
-      markAlertAcknowledged(alertId);
+    } catch {
+      if (activeAlertIdRef.current === alert.id) {
+        setHistory([]);
+        setHistoryError('Unable to load resolution history.');
+      }
+    }
+  };
+
+  const handleStatusChange = async (alertId: number, status: AlertStatus, note?: string) => {
+    const existing =
+      alerts.find((a) => a.id === alertId) ??
+      (selectedAlert?.id === alertId ? selectedAlert : null);
+    const wasNew = existing ? resolvedStatus(existing) === 'new' : false;
+    setAckBusyId(alertId);
+    setError(null);
+    setModalError(null);
+    try {
+      const res = await api.updateAlertStatus(alertId, status, note);
+      setAlerts((prev) => prev.map((item) => (item.id === alertId ? res.alert : item)));
+      setSelectedAlert((prev) => (prev?.id === alertId ? res.alert : prev));
+      if (activeAlertIdRef.current === alertId) {
+        const hRes = await api.getAlertHistory(alertId);
+        if (activeAlertIdRef.current === alertId) {
+          setHistory(Array.isArray(hRes.history) ? hRes.history : []);
+        }
+      }
+      if (wasNew && status !== 'new') {
+        markAlertAcknowledged(alertId);
+      } else if (!wasNew && status === 'new') {
+        void refreshUnreadAlerts();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to acknowledge alert');
+      const msg = err instanceof Error ? err.message : 'Unable to update incident status';
+      if (activeAlertIdRef.current === alertId) {
+        setModalError(msg);
+      } else {
+        setError(msg);
+      }
     } finally {
       setAckBusyId(null);
+    }
+  };
+
+  const handleAddNote = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const targetId = selectedAlert?.id;
+    const trimmed = noteInput.trim();
+    if (!targetId || !trimmed) return;
+    setNoteBusy(true);
+    setModalError(null);
+    try {
+      const res = await api.addAlertNote(targetId, trimmed);
+      if (activeAlertIdRef.current === targetId) {
+        setHistory((prev) => [res.entry, ...prev]);
+        setSelectedAlert((prev) =>
+          prev?.id === targetId
+            ? { ...prev, resolution_note: trimmed, source_kind: 'human_reviewed' }
+            : prev,
+        );
+      }
+      setAlerts((prev) =>
+        prev.map((a) =>
+          a.id === targetId ? { ...a, resolution_note: trimmed, source_kind: 'human_reviewed' } : a,
+        ),
+      );
+      setNoteInput('');
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Unable to save note');
+    } finally {
+      setNoteBusy(false);
+    }
+  };
+
+  const toggleSelectRow = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleBulkAcknowledge = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.bulkAcknowledgeAlerts(selectedIds);
+      setNotice(`Acknowledged ${res.updated} selected incidents.`);
+      await Promise.all([loadAlerts(), refreshUnreadAlerts()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk acknowledgement failed');
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -139,6 +278,14 @@ export function AlertsPage() {
 
   const rangeStart = total === 0 ? 0 : offset + 1;
   const rangeEnd = offset + alerts.length;
+  const exportHref = alertsExportUrl({
+    severity: severity || undefined,
+    status: statusFilter || undefined,
+    unacknowledged: unackedOnly || undefined,
+    camera: camera || undefined,
+    type: alertType || undefined,
+    search: search || undefined,
+  });
 
   return (
     <>
@@ -146,23 +293,40 @@ export function AlertsPage() {
         <div>
           <h1 className="page-header__title">Alerts and incidents</h1>
           <p className="page-header__subtitle">
-            Searchable detection ledger with snapshots, recording links, and acknowledgement tracking
+            Incident triage ledger with snapshots, linked recordings, operator notes, resolution history, and CSV export
           </p>
         </div>
         <div className="page-header__actions">
+          {canOperate && selectedIds.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkAcknowledge()}
+            >
+              <CheckCheck size={15} strokeWidth={1.6} aria-hidden="true" />
+              Acknowledge selected ({selectedIds.length})
+            </button>
+          ) : null}
+          <a href={exportHref} className="btn" download="sentinel-alerts-export.csv">
+            <Download size={15} strokeWidth={1.6} aria-hidden="true" />
+            Export CSV
+          </a>
           <button type="button" className="btn" onClick={() => void loadAlerts()}>
             <RefreshCw size={15} strokeWidth={1.6} aria-hidden="true" />
             Refresh
           </button>
-          <button
-            type="button"
-            className="btn btn--danger"
-            disabled={total === 0}
-            onClick={() => setClearModalOpen(true)}
-          >
-            <Trash2 size={15} strokeWidth={1.6} aria-hidden="true" />
-            Clear all
-          </button>
+          {isAdmin ? (
+            <button
+              type="button"
+              className="btn btn--danger"
+              disabled={total === 0}
+              onClick={() => setClearModalOpen(true)}
+            >
+              <Trash2 size={15} strokeWidth={1.6} aria-hidden="true" />
+              Clear all
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -172,6 +336,12 @@ export function AlertsPage() {
           <button type="button" className="btn btn--sm" onClick={() => void loadAlerts()}>
             Retry
           </button>
+        </div>
+      ) : null}
+
+      {notice ? (
+        <div className="notice-banner" role="status">
+          <span>{notice}</span>
         </div>
       ) : null}
 
@@ -211,7 +381,7 @@ export function AlertsPage() {
 
           <div className="field filter-bar__item">
             <label htmlFor="alerts-type" className="field__label">
-              Type
+              Category
             </label>
             <select
               id="alerts-type"
@@ -219,7 +389,7 @@ export function AlertsPage() {
               value={alertType}
               onChange={(e) => updateParam('type', e.target.value)}
             >
-              <option value="">All types</option>
+              <option value="">All categories</option>
               <option value="detection">Detection</option>
               <option value="weapon">Threat object</option>
               <option value="motion">Motion</option>
@@ -246,18 +416,20 @@ export function AlertsPage() {
             </select>
           </div>
 
-          <div className="field">
+          <div className="field filter-bar__item">
             <label htmlFor="alerts-status" className="field__label">
-              State
+              Incident state
             </label>
             <select
               id="alerts-status"
               className="select"
-              value={unackedOnly ? 'true' : ''}
-              onChange={(e) => updateParam('unacknowledged', e.target.value)}
+              value={statusFilter}
+              onChange={(e) => updateParam('status', e.target.value)}
             >
               <option value="">All states</option>
-              <option value="true">Unacknowledged only</option>
+              <option value="new">New</option>
+              <option value="acknowledged">Acknowledged</option>
+              <option value="resolved">Resolved</option>
             </select>
           </div>
         </div>
@@ -280,11 +452,16 @@ export function AlertsPage() {
             <table className="data-table">
               <thead>
                 <tr>
+                  {canOperate ? (
+                    <th scope="col" className="table-select-col">
+                      <span className="sr-only">Select</span>
+                    </th>
+                  ) : null}
                   <th scope="col">ID</th>
                   <th scope="col">Timestamp</th>
                   <th scope="col">Camera</th>
                   <th scope="col">Event</th>
-                  <th scope="col">Type</th>
+                  <th scope="col">Origin</th>
                   <th scope="col">Severity</th>
                   <th scope="col" className="num">Confidence</th>
                   <th scope="col">Status</th>
@@ -293,17 +470,38 @@ export function AlertsPage() {
               </thead>
               <tbody>
                 {alerts.map((alert) => {
-                  const acked = Boolean(alert.acknowledged);
+                  const st = resolvedStatus(alert);
+                  const reviewed = alert.source_kind === 'human_reviewed' || Boolean(alert.reviewed_by);
                   return (
                     <tr key={alert.id}>
+                      {canOperate ? (
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select alert #${alert.id}`}
+                            checked={selectedIds.includes(alert.id)}
+                            onChange={() => toggleSelectRow(alert.id)}
+                          />
+                        </td>
+                      ) : null}
                       <td className="mono">#{alert.id}</td>
                       <td className="mono">{alert.timestamp}</td>
-                      <td>{alert.camera_name}</td>
+                      <td>
+                        {alert.camera_name}
+                        {alert.zone_name ? (
+                          <div className="panel__meta">Zone: {alert.zone_name}</div>
+                        ) : null}
+                      </td>
                       <td>
                         {alert.label}
                         {alert.person_name ? ` (${alert.person_name})` : ''}
                       </td>
-                      <td>{alert.alert_type}</td>
+                      <td>
+                        <StatusChip
+                          tone={reviewed ? 'info' : 'neutral'}
+                          label={reviewed ? 'Human reviewed' : 'AI detection'}
+                        />
+                      </td>
                       <td>
                         <StatusChip
                           tone={severityTone(alert.severity)}
@@ -312,10 +510,7 @@ export function AlertsPage() {
                       </td>
                       <td className="num">{Number(alert.confidence || 0).toFixed(1)}%</td>
                       <td>
-                        <StatusChip
-                          tone={acked ? 'neutral' : 'warning'}
-                          label={acked ? 'Acknowledged' : 'Open'}
-                        />
+                        <StatusChip tone={statusChipTone(st)} label={statusChipLabel(st)} />
                       </td>
                       <td>
                         <div className="table-actions">
@@ -323,24 +518,32 @@ export function AlertsPage() {
                             type="button"
                             className="btn btn--sm"
                             aria-label={`Inspect alert #${alert.id} (${alert.label})`}
-                            onClick={() => {
-                              setSnapshotFailed(false);
-                              setSelectedAlert(alert);
-                            }}
+                            onClick={() => void openInspect(alert)}
                           >
                             <Eye size={14} strokeWidth={1.6} aria-hidden="true" />
                             Inspect
                           </button>
-                          {!acked ? (
+                          {canOperate && st === 'new' ? (
                             <button
                               type="button"
                               className="btn btn--sm btn--primary"
                               disabled={ackBusyId === alert.id}
                               aria-label={`Acknowledge alert #${alert.id} (${alert.label})`}
-                              onClick={() => void handleAcknowledge(alert.id)}
+                              onClick={() => void handleStatusChange(alert.id, 'acknowledged')}
                             >
                               <Check size={14} strokeWidth={1.6} aria-hidden="true" />
                               Ack
+                            </button>
+                          ) : null}
+                          {canOperate && st === 'acknowledged' ? (
+                            <button
+                              type="button"
+                              className="btn btn--sm"
+                              disabled={ackBusyId === alert.id}
+                              aria-label={`Resolve alert #${alert.id} (${alert.label})`}
+                              onClick={() => void handleStatusChange(alert.id, 'resolved')}
+                            >
+                              Resolve
                             </button>
                           ) : null}
                         </div>
@@ -380,24 +583,44 @@ export function AlertsPage() {
 
       <Modal
         isOpen={Boolean(selectedAlert)}
-        title={selectedAlert ? `Alert #${selectedAlert.id}: ${selectedAlert.label}` : 'Alert detail'}
+        title={selectedAlert ? `Incident #${selectedAlert.id}: ${selectedAlert.label}` : 'Incident detail'}
         size="md"
-        onClose={() => setSelectedAlert(null)}
+        onClose={() => {
+          activeAlertIdRef.current = null;
+          setSelectedAlert(null);
+        }}
         footer={
           selectedAlert ? (
             <>
-              {!selectedAlert.acknowledged ? (
+              {canOperate && resolvedStatus(selectedAlert) !== 'acknowledged' ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={ackBusyId === selectedAlert.id}
+                  onClick={() => void handleStatusChange(selectedAlert.id, 'acknowledged')}
+                >
+                  Mark acknowledged
+                </button>
+              ) : null}
+              {canOperate && resolvedStatus(selectedAlert) !== 'resolved' ? (
                 <button
                   type="button"
                   className="btn btn--primary"
                   disabled={ackBusyId === selectedAlert.id}
-                  onClick={() => void handleAcknowledge(selectedAlert.id)}
+                  onClick={() => void handleStatusChange(selectedAlert.id, 'resolved')}
                 >
                   <Check size={15} strokeWidth={1.6} aria-hidden="true" />
-                  Acknowledge alert
+                  Mark resolved
                 </button>
               ) : null}
-              <button type="button" className="btn" onClick={() => setSelectedAlert(null)}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  activeAlertIdRef.current = null;
+                  setSelectedAlert(null);
+                }}
+              >
                 Close
               </button>
             </>
@@ -405,7 +628,12 @@ export function AlertsPage() {
         }
       >
         {selectedAlert ? (
-          <>
+          <div className="meter-list">
+            {modalError ? (
+              <div className="notice-banner notice-banner--danger" role="alert">
+                <span>{modalError}</span>
+              </div>
+            ) : null}
             <dl className="kv-list">
               <div className="kv-item">
                 <dt>Camera</dt>
@@ -416,17 +644,25 @@ export function AlertsPage() {
                 <dd className="mono">{selectedAlert.timestamp}</dd>
               </div>
               <div className="kv-item">
-                <dt>Severity</dt>
+                <dt>Origin</dt>
                 <dd>
+                  {selectedAlert.source_kind === 'human_reviewed' || selectedAlert.reviewed_by
+                    ? `Human reviewed (${selectedAlert.reviewed_by || 'operator'})`
+                    : 'AI detection (unreviewed)'}
+                </dd>
+              </div>
+              <div className="kv-item">
+                <dt>Status &amp; Severity</dt>
+                <dd className="toolbar-inline">
+                  <StatusChip
+                    tone={statusChipTone(resolvedStatus(selectedAlert))}
+                    label={statusChipLabel(resolvedStatus(selectedAlert))}
+                  />
                   <StatusChip
                     tone={severityTone(selectedAlert.severity)}
                     label={severityLabel(selectedAlert.severity)}
                   />
                 </dd>
-              </div>
-              <div className="kv-item">
-                <dt>Confidence</dt>
-                <dd className="mono">{Number(selectedAlert.confidence || 0).toFixed(1)}%</dd>
               </div>
             </dl>
 
@@ -454,6 +690,7 @@ export function AlertsPage() {
                 <div className="media-frame">
                   <video
                     controls
+                    muted
                     preload="metadata"
                     poster={
                       selectedAlert.snapshot_path && !snapshotFailed
@@ -461,9 +698,7 @@ export function AlertsPage() {
                         : undefined
                     }
                     src={footageVideoUrl(selectedAlert.footage_id)}
-                  >
-                    <track kind="captions" />
-                  </video>
+                  />
                 </div>
               </div>
             ) : selectedAlert.footage_path ? (
@@ -479,7 +714,60 @@ export function AlertsPage() {
                 </Link>
               </div>
             ) : null}
-          </>
+
+            {canOperate ? (
+              <form className="meter-list" onSubmit={(e) => void handleAddNote(e)}>
+                <div className="field">
+                  <label htmlFor="incident-note-input" className="field__label">
+                    Add operator note
+                  </label>
+                  <div className="toolbar-inline">
+                    <input
+                      id="incident-note-input"
+                      type="text"
+                      className="input"
+                      maxLength={500}
+                      placeholder="Record triage findings or resolution summary"
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn--primary"
+                      disabled={noteBusy || !noteInput.trim()}
+                    >
+                      <MessageSquarePlus size={15} strokeWidth={1.6} aria-hidden="true" />
+                      Save note
+                    </button>
+                  </div>
+                </div>
+              </form>
+            ) : null}
+
+            <div className="field">
+              <span className="field__label">Resolution history</span>
+              {historyError ? (
+                <p className="panel__meta" role="alert">{historyError}</p>
+              ) : history.length === 0 ? (
+                <p className="panel__meta">No operator triage actions recorded yet.</p>
+              ) : (
+                <div className="history-list" role="region" aria-label="Incident resolution history">
+                  {history.map((item) => (
+                    <div key={item.id} className="history-item">
+                      <div className="history-item__meta">
+                        <span className="history-item__actor mono">
+                          <span>{item.actor}</span>
+                          <span>{item.action}</span>
+                        </span>
+                        <span className="mono">{item.timestamp}</span>
+                      </div>
+                      {item.note ? <span>{item.note}</span> : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         ) : null}
       </Modal>
 

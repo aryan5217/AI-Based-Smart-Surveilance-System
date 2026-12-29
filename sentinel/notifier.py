@@ -26,8 +26,12 @@ except ImportError:
     winsound = None
 
 import config
+import database as db
+from sentinel.zones import validate_https_webhook_url
 
 logger = logging.getLogger("sentinel.notifier")
+
+_SEVERITY_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 
 
 def sanitize_header_value(value: str) -> str:
@@ -35,17 +39,26 @@ def sanitize_header_value(value: str) -> str:
     return re.sub(r"[\r\n]+", " ", str(value or "")).strip()[:200]
 
 
-def send_email_sync(subject: str, body: str, snap: Any = None) -> bool:
+def send_email_sync(
+    subject: str,
+    body: str,
+    snap: Any = None,
+    *,
+    receiver: str | None = None,
+    include_snapshot: bool | None = None,
+    force_enabled: bool = False,
+) -> bool:
     """Send an alert email over verified STARTTLS with bounded timeout."""
-    if not config.EMAIL_ENABLED:
+    if not force_enabled and not config.EMAIL_ENABLED:
         return False
-    if not (config.EMAIL_SENDER and config.EMAIL_PASSWORD and config.EMAIL_RECEIVER):
+    target_receiver = (receiver or config.EMAIL_RECEIVER or "").strip()
+    if not (config.EMAIL_SENDER and config.EMAIL_PASSWORD and target_receiver):
         return False
     if "your_" in config.EMAIL_SENDER or "your_" in config.EMAIL_PASSWORD:
         return False
 
     clean_sender = sanitize_header_value(config.EMAIL_SENDER)
-    clean_receiver = sanitize_header_value(config.EMAIL_RECEIVER)
+    clean_receiver = sanitize_header_value(target_receiver)
     clean_subject = sanitize_header_value(subject)
 
     msg = MIMEMultipart()
@@ -54,7 +67,12 @@ def send_email_sync(subject: str, body: str, snap: Any = None) -> bool:
     msg["Subject"] = f"[SENTINEL AI] {clean_subject}"
     msg.attach(MIMEText(str(body or "")))
 
-    if snap is not None and getattr(config, "EMAIL_ATTACH_SNAPSHOT", False):
+    attach = (
+        bool(include_snapshot)
+        if include_snapshot is not None
+        else getattr(config, "EMAIL_ATTACH_SNAPSHOT", False)
+    )
+    if snap is not None and attach:
         ok, buf = cv2.imencode(".jpg", snap)
         if ok:
             msg.attach(MIMEImage(buf.tobytes(), name="alert_snapshot.jpg"))
@@ -68,27 +86,32 @@ def send_email_sync(subject: str, body: str, snap: Any = None) -> bool:
     return True
 
 
-def send_ntfy_sync(subject: str, body: str, priority: str = "default") -> bool:
+def send_ntfy_sync(
+    subject: str,
+    body: str,
+    priority: str = "default",
+    *,
+    ntfy_url: str | None = None,
+    ntfy_topic: str | None = None,
+    force_enabled: bool = False,
+) -> bool:
     """Send an optional free-tier ntfy.sh push notification over verified HTTPS."""
-    if not getattr(config, "NTFY_ENABLED", False):
+    if not force_enabled and not getattr(config, "NTFY_ENABLED", False):
         return False
-    topic = sanitize_header_value(getattr(config, "NTFY_TOPIC", ""))
-    base_url = getattr(config, "NTFY_URL", "https://ntfy.sh").strip()
-    if not topic or not base_url:
-        return False
-
-    parsed = urllib.parse.urlparse(base_url)
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        logger.warning("Refusing invalid or non-HTTPS NTFY_URL.")
+    raw_topic = ntfy_topic if ntfy_topic is not None else getattr(config, "NTFY_TOPIC", "")
+    topic = sanitize_header_value(raw_topic)
+    raw_url = ntfy_url if ntfy_url is not None else getattr(config, "NTFY_URL", "https://ntfy.sh")
+    base_url = raw_url.strip()
+    if not topic or topic in (".", "..") or not base_url:
         return False
 
+    try:
+        validated_url = validate_https_webhook_url(base_url, resolve_dns=True)
+    except ValueError:
+        logger.warning("Refusing invalid or restricted NTFY_URL.")
+        return False
+
+    parsed = urllib.parse.urlparse(validated_url)
     title_ascii = (
         sanitize_header_value(subject).encode("ascii", "ignore").decode("ascii").strip()
         or "Sentinel AI Alert"
@@ -99,7 +122,8 @@ def send_ntfy_sync(subject: str, body: str, priority: str = "default") -> bool:
         context=ssl.create_default_context(),
     )
     try:
-        path = f"/{urllib.parse.quote(topic, safe='')}"
+        prefix = parsed.path.rstrip("/")
+        path = f"{prefix}/{urllib.parse.quote(topic, safe='')}"
         conn.request(
             "POST",
             path,
@@ -117,13 +141,20 @@ def send_ntfy_sync(subject: str, body: str, priority: str = "default") -> bool:
         conn.close()
 
 
-def send_telegram_sync(subject: str, body: str) -> bool:
+def send_telegram_sync(
+    subject: str,
+    body: str,
+    *,
+    chat_id: str | None = None,
+    force_enabled: bool = False,
+) -> bool:
     """Send an optional free Telegram Bot API message over verified HTTPS."""
-    if not getattr(config, "TELEGRAM_ENABLED", False):
+    if not force_enabled and not getattr(config, "TELEGRAM_ENABLED", False):
         return False
     token = getattr(config, "TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = getattr(config, "TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
+    raw_chat = chat_id if chat_id is not None else getattr(config, "TELEGRAM_CHAT_ID", "")
+    target_chat = raw_chat.strip()
+    if not token or not target_chat:
         return False
 
     conn = http.client.HTTPSConnection(
@@ -134,7 +165,7 @@ def send_telegram_sync(subject: str, body: str) -> bool:
     try:
         payload = json.dumps(
             {
-                "chat_id": chat_id,
+                "chat_id": target_chat,
                 "text": f"[SENTINEL AI] {sanitize_header_value(subject)}\n{body}",
             }
         ).encode("utf-8")
@@ -151,6 +182,127 @@ def send_telegram_sync(subject: str, body: str) -> bool:
         conn.close()
 
 
+def send_test_notification(channel: str) -> dict[str, Any]:
+    """Send a safe test notification (never transmits private footage or biometric data)."""
+    norm = str(channel or "in_app").strip().lower()
+    if norm not in ("in_app", "email", "ntfy", "telegram"):
+        raise ValueError("channel must be one of: in_app, email, ntfy, telegram.")
+
+    settings = db.get_notification_settings()
+    subject = "Sentinel AI test notification"
+    body = (
+        "This is a configuration test from Sentinel AI. "
+        "No camera footage or biometric data is attached."
+    )
+
+    if norm == "in_app":
+        db.record_notification_log(
+            channel="in_app",
+            subject=subject,
+            severity="LOW",
+            status="test_ok",
+            detail="In-app notification channel verified.",
+        )
+        return {
+            "ok": True,
+            "channel": "in_app",
+            "message": "In-app notification channel is operational.",
+        }
+
+    if norm == "email":
+        receiver = settings.get("email_receiver") or config.EMAIL_RECEIVER
+        if not (config.EMAIL_SENDER and config.EMAIL_PASSWORD):
+            msg = (
+                "SMTP sender credentials (EMAIL_SENDER / EMAIL_PASSWORD) "
+                "are not configured in environment."
+            )
+            db.record_notification_log(
+                channel="email", subject=subject, severity="LOW", status="test_failed", detail=msg
+            )
+            return {"ok": False, "channel": "email", "message": msg}
+        if not receiver:
+            msg = "Email receiver address is not configured."
+            db.record_notification_log(
+                channel="email", subject=subject, severity="LOW", status="test_failed", detail=msg
+            )
+            return {"ok": False, "channel": "email", "message": msg}
+        try:
+            ok = send_email_sync(
+                subject,
+                body,
+                snap=None,
+                receiver=receiver,
+                include_snapshot=False,
+                force_enabled=True,
+            )
+            status = "test_ok" if ok else "test_failed"
+            msg = "Test email sent." if ok else "Email adapter rejected delivery."
+        except Exception as exc:
+            ok = False
+            status = "test_failed"
+            msg = f"SMTP delivery failed ({type(exc).__name__})."
+        db.record_notification_log(
+            channel="email", subject=subject, severity="LOW", status=status, detail=msg
+        )
+        return {"ok": ok, "channel": "email", "message": msg}
+
+    if norm == "ntfy":
+        topic = settings.get("ntfy_topic") or config.NTFY_TOPIC
+        url = settings.get("ntfy_url") or config.NTFY_URL
+        if not topic:
+            msg = "ntfy topic is not configured."
+            db.record_notification_log(
+                channel="ntfy", subject=subject, severity="LOW", status="test_failed", detail=msg
+            )
+            return {"ok": False, "channel": "ntfy", "message": msg}
+        try:
+            ok = send_ntfy_sync(
+                subject,
+                body,
+                priority="default",
+                ntfy_url=url,
+                ntfy_topic=topic,
+                force_enabled=True,
+            )
+            status = "test_ok" if ok else "test_failed"
+            msg = "Test ntfy message delivered." if ok else "ntfy server rejected delivery."
+        except Exception as exc:
+            ok = False
+            status = "test_failed"
+            msg = f"ntfy delivery failed ({type(exc).__name__})."
+        db.record_notification_log(
+            channel="ntfy", subject=subject, severity="LOW", status=status, detail=msg
+        )
+        return {"ok": ok, "channel": "ntfy", "message": msg}
+
+    # Telegram
+    chat_id = settings.get("telegram_chat_id") or config.TELEGRAM_CHAT_ID
+    if not config.TELEGRAM_BOT_TOKEN:
+        msg = "TELEGRAM_BOT_TOKEN is not configured in environment."
+        db.record_notification_log(
+            channel="telegram", subject=subject, severity="LOW", status="test_failed", detail=msg
+        )
+        return {"ok": False, "channel": "telegram", "message": msg}
+    if not chat_id:
+        msg = "Telegram chat ID is not configured."
+        db.record_notification_log(
+            channel="telegram", subject=subject, severity="LOW", status="test_failed", detail=msg
+        )
+        return {"ok": False, "channel": "telegram", "message": msg}
+    try:
+        ok = send_telegram_sync(subject, body, chat_id=chat_id, force_enabled=True)
+        status = "test_ok" if ok else "test_failed"
+        msg = "Test Telegram message delivered." if ok else "Telegram API rejected delivery."
+    except Exception as exc:
+        ok = False
+        status = "test_failed"
+        msg = f"Telegram delivery failed ({type(exc).__name__})."
+    db.record_notification_log(
+        channel="telegram", subject=subject, severity="LOW", status=status, detail=msg
+    )
+    return {"ok": ok, "channel": "telegram", "message": msg}
+
+
 @dataclass(frozen=True)
 class NotificationItem:
     kind: str  # "alarm" | "alert"
@@ -158,6 +310,8 @@ class NotificationItem:
     body: str = ""
     critical: bool = False
     snap: Any = None
+    severity: str = "HIGH"
+    alert_type: str = "detection"
 
 
 class NotificationWorker:
@@ -170,6 +324,7 @@ class NotificationWorker:
         self._thread: threading.Thread | None = None
         self._alarm_debounce_sec = max(0.5, float(alarm_debounce_sec))
         self._last_alarm_ts = 0.0
+        self._last_alert_ts: dict[str, float] = {}
         self._dropped_count = 0
         self._sent_count = 0
         self._lock = threading.Lock()
@@ -203,26 +358,99 @@ class NotificationWorker:
             self._last_alarm_ts = now
         return self._enqueue(NotificationItem(kind="alarm", critical=critical))
 
-    def send_alert(self, subject: str, body: str, critical: bool = False, snap: Any = None) -> bool:
-        if not (
-            config.EMAIL_ENABLED
-            or getattr(config, "NTFY_ENABLED", False)
-            or getattr(config, "TELEGRAM_ENABLED", False)
-        ):
+    def _runtime_settings(self) -> dict[str, Any]:
+        try:
+            settings = db.get_notification_settings()
+        except Exception:
+            settings = {
+                "in_app_enabled": True,
+                "email_enabled": bool(config.EMAIL_ENABLED),
+                "email_receiver": config.EMAIL_RECEIVER or "",
+                "telegram_enabled": bool(config.TELEGRAM_ENABLED),
+                "telegram_chat_id": config.TELEGRAM_CHAT_ID or "",
+                "ntfy_enabled": bool(config.NTFY_ENABLED),
+                "ntfy_url": config.NTFY_URL or "https://ntfy.sh",
+                "ntfy_topic": config.NTFY_TOPIC or "",
+                "min_severity": "HIGH",
+                "event_types": ["weapon", "detection", "face", "system"],
+                "cooldown_sec": 30,
+                "include_snapshot": bool(getattr(config, "EMAIL_ATTACH_SNAPSHOT", False)),
+                "configured_in_db": False,
+            }
+        if not settings.get("configured_in_db"):
+            settings = dict(settings)
+            settings["email_enabled"] = bool(settings.get("email_enabled") or config.EMAIL_ENABLED)
+            settings["ntfy_enabled"] = bool(settings.get("ntfy_enabled") or config.NTFY_ENABLED)
+            settings["telegram_enabled"] = bool(
+                settings.get("telegram_enabled") or config.TELEGRAM_ENABLED
+            )
+            settings["include_snapshot"] = bool(
+                settings.get("include_snapshot") or getattr(config, "EMAIL_ATTACH_SNAPSHOT", False)
+            )
+        return settings
+
+    def send_alert(
+        self,
+        subject: str,
+        body: str,
+        critical: bool = False,
+        snap: Any = None,
+        *,
+        severity: str | None = None,
+        alert_type: str = "detection",
+    ) -> bool:
+        settings = self._runtime_settings()
+        any_external = bool(
+            settings.get("email_enabled")
+            or settings.get("ntfy_enabled")
+            or settings.get("telegram_enabled")
+        )
+        if not any_external:
             return False
-        need_snap = config.EMAIL_ENABLED and getattr(config, "EMAIL_ATTACH_SNAPSHOT", False)
+
+        eff_sev = (severity or ("CRITICAL" if critical else "HIGH")).strip().upper()
+        min_sev = str(settings.get("min_severity") or "HIGH").upper()
+        if _SEVERITY_RANK.get(eff_sev, 1) < _SEVERITY_RANK.get(min_sev, 3):
+            return False
+
+        allowed_types = settings.get("event_types")
+        norm_type = str(alert_type or "detection").lower()
+        if isinstance(allowed_types, list) and norm_type not in allowed_types:
+            return False
+
+        cooldown = max(1, int(settings.get("cooldown_sec") or 30))
+        dedup_key = f"{norm_type}:{sanitize_header_value(subject)[:60]}"
+        now = time.monotonic()
+        with self._lock:
+            if len(self._last_alert_ts) > 500:
+                cutoff = now - max(cooldown * 2, 300)
+                self._last_alert_ts = {
+                    k: ts for k, ts in self._last_alert_ts.items() if ts >= cutoff
+                }
+            if now - self._last_alert_ts.get(dedup_key, -1e9) < cooldown:
+                return False
+
+        need_snap = bool(settings.get("email_enabled")) and bool(
+            settings.get("include_snapshot")
+        )
         copied_snap = (
             snap.copy() if (need_snap and snap is not None and hasattr(snap, "copy")) else None
         )
-        return self._enqueue(
+        enqueued = self._enqueue(
             NotificationItem(
                 kind="alert",
                 subject=subject,
                 body=body,
                 critical=critical,
                 snap=copied_snap,
+                severity=eff_sev,
+                alert_type=norm_type,
             )
         )
+        if enqueued:
+            with self._lock:
+                self._last_alert_ts[dedup_key] = now
+        return enqueued
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -269,21 +497,50 @@ class NotificationWorker:
                 if item.kind == "alarm":
                     delivered = self._play_alarm(item.critical)
                 elif item.kind == "alert":
-                    if config.EMAIL_ENABLED:
-                        delivered = send_email_sync(item.subject, item.body, item.snap) or delivered
-                    if getattr(config, "NTFY_ENABLED", False):
-                        delivered = (
-                            send_ntfy_sync(
+                    settings = self._runtime_settings()
+                    if settings.get("email_enabled"):
+                        try:
+                            ok = send_email_sync(
+                                item.subject,
+                                item.body,
+                                item.snap,
+                                receiver=settings.get("email_receiver") or config.EMAIL_RECEIVER,
+                                include_snapshot=bool(settings.get("include_snapshot")),
+                                force_enabled=True,
+                            )
+                        except Exception as exc:
+                            logger.warning("Email delivery failed: %s", type(exc).__name__)
+                            ok = False
+                        delivered = ok or delivered
+                        self._log_delivery("email", item.subject, item.severity, ok)
+                    if settings.get("ntfy_enabled"):
+                        try:
+                            ok = send_ntfy_sync(
                                 item.subject,
                                 item.body,
                                 priority="urgent" if item.critical else "default",
+                                ntfy_url=settings.get("ntfy_url") or config.NTFY_URL,
+                                ntfy_topic=settings.get("ntfy_topic") or config.NTFY_TOPIC,
+                                force_enabled=True,
                             )
-                            or delivered
-                        )
-                    if getattr(config, "TELEGRAM_ENABLED", False):
-                        delivered = (
-                            send_telegram_sync(item.subject, item.body) or delivered
-                        )
+                        except Exception as exc:
+                            logger.warning("ntfy delivery failed: %s", type(exc).__name__)
+                            ok = False
+                        delivered = ok or delivered
+                        self._log_delivery("ntfy", item.subject, item.severity, ok)
+                    if settings.get("telegram_enabled"):
+                        try:
+                            ok = send_telegram_sync(
+                                item.subject,
+                                item.body,
+                                chat_id=settings.get("telegram_chat_id") or config.TELEGRAM_CHAT_ID,
+                                force_enabled=True,
+                            )
+                        except Exception as exc:
+                            logger.warning("Telegram delivery failed: %s", type(exc).__name__)
+                            ok = False
+                        delivered = ok or delivered
+                        self._log_delivery("telegram", item.subject, item.severity, ok)
                 if delivered:
                     with self._lock:
                         self._sent_count += 1
@@ -293,6 +550,18 @@ class NotificationWorker:
                 )
             finally:
                 self._queue.task_done()
+
+    def _log_delivery(self, channel: str, subject: str, severity: str, ok: bool) -> None:
+        try:
+            db.record_notification_log(
+                channel=channel,
+                subject=subject,
+                severity=severity,
+                status="sent" if ok else "failed",
+                detail=None if ok else "Adapter returned unsuccessful delivery.",
+            )
+        except Exception as exc:
+            logger.debug("Failed to record notification delivery log: %s", exc)
 
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()

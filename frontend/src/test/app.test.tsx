@@ -150,6 +150,9 @@ describe('Sentinel AI Console', () => {
             authenticated: authed,
             biometrics_enabled: false,
             csrf_token: authed ? 'csrf-test-token' : undefined,
+            user: authed
+              ? { id: null, username: 'Admin', role: 'admin', allowed_cameras: [] }
+              : undefined,
           });
         }
         if (url === '/api/auth/login' && method === 'POST') {
@@ -158,7 +161,12 @@ describe('Sentinel AI Console', () => {
             return jsonResp({ error: 'Too many login attempts.' }, 429, { 'Retry-After': '30' });
           }
           authed = true;
-          return jsonResp({ status: 'ok', authenticated: true, csrf_token: 'csrf-test-token' });
+          return jsonResp({
+            status: 'ok',
+            authenticated: true,
+            csrf_token: 'csrf-test-token',
+            user: { id: null, username: 'Admin', role: 'admin', allowed_cameras: [] },
+          });
         }
         if (url === '/api/auth/logout' && method === 'POST') {
           authed = false;
@@ -203,6 +211,43 @@ describe('Sentinel AI Console', () => {
           const parsed = JSON.parse(String(init?.body ?? '{}')) as { enabled: boolean };
           cameraEnabled = parsed.enabled;
           return jsonResp({ status: 'updated', camera_name: 'CAM-01 Main Entrance', enabled: cameraEnabled });
+        }
+        if (url.startsWith('/api/alerts/') && url.endsWith('/history')) {
+          return jsonResp({
+            count: 1,
+            history: [
+              {
+                id: 1,
+                alert_id: 101,
+                actor: 'Admin',
+                action: 'status:acknowledged',
+                note: 'Reviewed footage',
+                timestamp: '2026-12-29 09:59:00',
+              },
+            ],
+          });
+        }
+        if (url.startsWith('/api/alerts/') && url.endsWith('/status') && method === 'PATCH') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { status: string };
+          ackedIds.add(101);
+          return jsonResp({
+            status: 'updated',
+            alert: {
+              id: 101,
+              camera_name: 'CAM-01 Main Entrance',
+              label: 'knife',
+              confidence: 92.5,
+              alert_type: 'weapon',
+              severity: 'CRITICAL',
+              snapshot_path: 'snap_101.jpg',
+              footage_id: 7,
+              timestamp: '2026-12-29 09:58:00',
+              acknowledged: 1,
+              status: parsed.status,
+              source_kind: 'human_reviewed',
+              reviewed_by: 'Admin',
+            },
+          });
         }
         if (url.startsWith('/api/alerts/acknowledge/') && method === 'POST') {
           const id = Number(url.split('/').pop());
@@ -297,6 +342,128 @@ describe('Sentinel AI Console', () => {
                 detail: null,
               },
             ],
+          });
+        }
+        if (url === '/api/notifications/settings' && method === 'GET') {
+          return jsonResp({
+            can_edit: true,
+            settings: {
+              in_app_enabled: true,
+              email_enabled: false,
+              email_receiver: '',
+              email_configured: false,
+              telegram_enabled: false,
+              telegram_chat_id: '',
+              telegram_configured: false,
+              ntfy_enabled: false,
+              ntfy_url: 'https://ntfy.sh',
+              ntfy_topic: '',
+              min_severity: 'HIGH',
+              event_types: ['weapon', 'detection', 'face', 'system'],
+              cooldown_sec: 30,
+              include_snapshot: false,
+            },
+          });
+        }
+        if (url === '/api/notifications/test' && method === 'POST') {
+          return jsonResp({ ok: true, channel: 'in_app', message: 'In-app notification channel is operational.' });
+        }
+        if (url.startsWith('/api/notifications/logs')) {
+          return jsonResp({ count: 0, logs: [] });
+        }
+        if (url.startsWith('/api/zones') && method === 'GET') {
+          return jsonResp({
+            count: 1,
+            zones: [
+              {
+                id: 1,
+                camera_name: 'CAM-01 Main Entrance',
+                name: 'Front Privacy Mask',
+                zone_type: 'privacy_mask',
+                points: [[0.05, 0.05], [0.4, 0.05], [0.4, 0.3], [0.05, 0.3]],
+                enabled: true,
+              },
+            ],
+          });
+        }
+        if (url === '/api/zones' && method === 'POST') {
+          return jsonResp({
+            status: 'created',
+            zone: {
+              id: 2,
+              camera_name: 'CAM-01 Main Entrance',
+              name: 'Center ROI',
+              zone_type: 'roi',
+              points: [[0.2, 0.2], [0.8, 0.2], [0.8, 0.85], [0.2, 0.85]],
+              enabled: true,
+            },
+          }, 201);
+        }
+        if (url === '/api/users' && method === 'GET') {
+          return jsonResp({
+            primary_admin: 'Admin',
+            roles: ['admin', 'operator', 'viewer'],
+            count: 1,
+            users: [
+              {
+                id: 2,
+                username: 'ops_jane',
+                role: 'operator',
+                is_active: true,
+                allowed_cameras: [],
+                updated_at: '2026-12-29 09:00:00',
+              },
+            ],
+          });
+        }
+        if (url.startsWith('/api/demo/overview')) {
+          return jsonResp({
+            mode: 'isolated_demo',
+            isolated: true,
+            simulated: true,
+            notice: 'SIMULATED DEMONSTRATION MODE — All cameras, detections, alerts, and analytics are synthetic.',
+            active_role: {
+              key: 'admin',
+              username: 'demo-admin',
+              role: 'admin',
+              label: 'Demo Administrator',
+              permissions: 'Full demo view',
+              allowed_cameras: ['DEMO-01 Campus Lobby'],
+            },
+            role_profiles: [],
+            cameras: [
+              {
+                name: 'DEMO-01 Campus Lobby',
+                label: 'Simulated Lobby Feed',
+                source: 'synthetic://demo-lobby',
+                status: 'simulated',
+                enabled: true,
+                fps: 12,
+                ai_fps: 4,
+                simulated: true,
+                stream_url: '/api/demo/stream/DEMO-01%20Campus%20Lobby',
+              },
+            ],
+            alerts: [
+              {
+                id: 1,
+                camera_name: 'DEMO-01 Campus Lobby',
+                label: 'person',
+                confidence: 92,
+                alert_type: 'detection',
+                severity: 'MEDIUM',
+                status: 'new',
+                timestamp: '2026-12-29 09:50:00',
+                simulated: true,
+              },
+            ],
+            recordings: [],
+            analytics: {
+              labels: ['2026-12-29'],
+              detections_per_day: [5],
+              high_severity_per_day: [1],
+              totals: { total_alerts: 1, open_alerts: 1, cameras_online: 1 },
+            },
           });
         }
         return jsonResp({ error: 'Not found' }, 404);
@@ -420,5 +587,41 @@ describe('Sentinel AI Console', () => {
     await user.click(screen.getByRole('button', { name: /open notifications/i }));
     expect(await screen.findByRole('dialog', { name: 'Notifications' })).toBeInTheDocument();
     expect(screen.getByText('knife')).toBeInTheDocument();
+  });
+
+  it('supports Phase 4 Zones, Users RBAC, Notification test, and Isolated Demo Mode with zero axe violations', async () => {
+    authed = true;
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    expect(await screen.findByRole('heading', { name: 'Operations overview' })).toBeInTheDocument();
+
+    // Zones & privacy masks page + keyboard preset creation + axe-core
+    await user.click(screen.getByRole('link', { name: /zones & masks/i }));
+    expect(await screen.findByRole('heading', { name: /detection zones and privacy masks/i })).toBeInTheDocument();
+    expect(screen.getAllByText('Front Privacy Mask').length).toBeGreaterThanOrEqual(1);
+    await user.click(screen.getByRole('button', { name: /preset: center roi/i }));
+    await user.click(screen.getByRole('button', { name: /save zone/i }));
+    expect(await screen.findByText(/zone saved and applied/i)).toBeInTheDocument();
+    expect((await axe.run(container)).violations).toEqual([]);
+
+    // Users & RBAC page + modal + axe-core
+    await user.click(screen.getByRole('link', { name: /users & rbac/i }));
+    expect(await screen.findByRole('heading', { name: /users and access control/i })).toBeInTheDocument();
+    expect(screen.getByText('ops_jane')).toBeInTheDocument();
+    expect((await axe.run(container)).violations).toEqual([]);
+
+    // Settings notification test button
+    await user.click(screen.getByRole('link', { name: /settings/i }));
+    expect(await screen.findByRole('heading', { name: /notification channels and alert routing/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /test in-app/i }));
+    expect(await screen.findByText(/in-app notification channel is operational/i)).toBeInTheDocument();
+
+    // Demo mode page: prominent simulated warning banner + axe-core
+    await user.click(screen.getByRole('link', { name: /demo mode/i }));
+    expect(await screen.findByRole('heading', { name: /isolated demonstration mode/i })).toBeInTheDocument();
+    expect(screen.getByText(/simulated demonstration environment/i)).toBeInTheDocument();
+    expect(screen.getAllByText('DEMO-01 Campus Lobby').length).toBeGreaterThanOrEqual(1);
+    expect((await axe.run(container)).violations).toEqual([]);
   });
 });

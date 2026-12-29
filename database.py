@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import hashlib
+import json
 import math
 import os
 import secrets
@@ -18,6 +19,7 @@ import sqlite3
 from typing import Any, Iterator
 
 import config
+from sentinel import db_phase4 as _p4
 
 DB_PATH = config.DB_PATH
 MAX_ALERTS_IN_DB = config.MAX_ALERTS_IN_DB
@@ -251,38 +253,64 @@ def init_db() -> None:
             except sqlite3.OperationalError:
                 pass
 
+        _p4.init_phase4_schema(cur)
+
 
 # ── SESSIONS ─────────────────────────────────────────────────
 
-def create_session(admin_id: str, lifetime_minutes: int | None = None) -> dict[str, str]:
-    """Create a revocable server-side session with an associated CSRF token."""
+def create_session(
+    admin_id: str,
+    lifetime_minutes: int | None = None,
+    *,
+    role: str = "admin",
+    user_id: int | None = None,
+    allowed_cameras: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create a revocable server-side session with role scope and CSRF token."""
     ttl = lifetime_minutes or getattr(config, "SESSION_LIFETIME_MINUTES", 60)
     now = _local_now()
     expires = now + timedelta(minutes=max(1, int(ttl)))
     sid = secrets.token_urlsafe(32)
     sid_hash = _hash_sid(sid)
     csrf_token = secrets.token_urlsafe(32)
+    clean_role = role if role in _p4.VALID_ROLES else "viewer"
+    clean_cams = list(allowed_cameras or [])
 
     with db_connection() as conn:
         # Opportunistically clean up expired sessions
         conn.execute("DELETE FROM sessions WHERE expires_at < ? OR revoked = 1", (_fmt_dt(now),))
         conn.execute(
             """
-            INSERT INTO sessions (sid, admin_id, csrf_token, created_at, expires_at, revoked)
-            VALUES (?, ?, ?, ?, ?, 0)
+            INSERT INTO sessions (
+                sid, admin_id, csrf_token, created_at, expires_at, revoked,
+                role, user_id, allowed_cameras_json
+            )
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
             """,
-            (sid_hash, admin_id, csrf_token, _fmt_dt(now), _fmt_dt(expires)),
+            (
+                sid_hash,
+                admin_id,
+                csrf_token,
+                _fmt_dt(now),
+                _fmt_dt(expires),
+                clean_role,
+                user_id,
+                json.dumps(clean_cams),
+            ),
         )
     return {
         "sid": sid,
         "admin_id": admin_id,
+        "role": clean_role,
+        "user_id": user_id,
+        "allowed_cameras": clean_cams,
         "csrf_token": csrf_token,
         "expires_at": _fmt_dt(expires),
     }
 
 
 def get_active_session(sid: str | None) -> dict[str, Any] | None:
-    """Return active non-revoked, non-expired session record or None."""
+    """Return active non-revoked, non-expired session record (with live RBAC check) or None."""
     if not sid or not isinstance(sid, str):
         return None
     now_str = _fmt_dt(_local_now())
@@ -290,13 +318,44 @@ def get_active_session(sid: str | None) -> dict[str, Any] | None:
     with db_connection() as conn:
         row = conn.execute(
             """
-            SELECT sid, admin_id, csrf_token, created_at, expires_at
+            SELECT sid, admin_id, csrf_token, created_at, expires_at,
+                   role, user_id, allowed_cameras_json
             FROM sessions
             WHERE sid = ? AND revoked = 0 AND expires_at > ?
             """,
             (sid_hash, now_str),
         ).fetchone()
-    return dict(row) if row else None
+        if not row:
+            return None
+        data = dict(row)
+        user_id = data.get("user_id")
+        if user_id is not None:
+            user_row = conn.execute(
+                "SELECT role, is_active, allowed_cameras_json FROM users WHERE id = ?",
+                (int(user_id),),
+            ).fetchone()
+            if not user_row or not bool(user_row["is_active"]):
+                conn.execute("UPDATE sessions SET revoked = 1 WHERE sid = ?", (sid_hash,))
+                return None
+            data["role"] = str(user_row["role"])
+            data["allowed_cameras_json"] = str(user_row["allowed_cameras_json"] or "[]")
+    try:
+        cams = json.loads(data.get("allowed_cameras_json") or "[]")
+        if not isinstance(cams, list):
+            cams = []
+    except (TypeError, ValueError):
+        cams = []
+    raw_role = data.get("role")
+    if raw_role in _p4.VALID_ROLES:
+        data["role"] = str(raw_role)
+    elif data.get("user_id") is None and not raw_role:
+        # Backward compatibility for pre-Phase-4 env admin sessions
+        data["role"] = "admin"
+    else:
+        data["role"] = "viewer"
+    data["allowed_cameras"] = [str(c) for c in cams if isinstance(c, str)]
+    data.pop("allowed_cameras_json", None)
+    return data
 
 
 def revoke_session(sid: str | None) -> None:
@@ -369,6 +428,8 @@ def insert_alert(
     footage_path: str | None = None,
     snapshot_path: str | None = None,
     footage_id: int | None = None,
+    zone_name: str | None = None,
+    source_kind: str = "ai_detection",
 ) -> int:
     try:
         parsed_conf = float(confidence)
@@ -407,14 +468,23 @@ def insert_alert(
         else None
     )
     clean_footage_id = int(footage_id) if footage_id is not None else None
+    clean_zone = (
+        zone_name.strip()[:64] if isinstance(zone_name, str) and zone_name.strip() else None
+    )
+    clean_source_kind = (
+        source_kind
+        if source_kind in ("ai_detection", "human_reviewed", "system")
+        else "ai_detection"
+    )
 
     with db_connection() as conn:
         cur = conn.execute(
             """
             INSERT INTO alerts
               (camera_name, label, confidence, alert_type, severity,
-               person_name, plate_text, footage_path, snapshot_path, footage_id, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               person_name, plate_text, footage_path, snapshot_path, footage_id,
+               timestamp, status, zone_name, source_kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
             """,
             (
                 (camera_name or "CAM-01").strip()[:120],
@@ -428,6 +498,8 @@ def insert_alert(
                 clean_snapshot,
                 clean_footage_id,
                 _fmt_dt(_local_now()),
+                clean_zone,
+                clean_source_kind,
             ),
         )
         new_id = int(cur.lastrowid or 0)
@@ -481,9 +553,14 @@ def query_alerts(
     alert_type: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    status: str | None = None,
+    allowed_cameras: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     limit = _limit(limit, 100)
     safe_offset = _safe_offset(offset)
+
+    if allowed_cameras is not None and len(allowed_cameras) == 0:
+        return [], 0
 
     norm_sev: str | None = None
     if severity and severity.strip():
@@ -497,7 +574,16 @@ def query_alerts(
         if norm_type not in config.VALID_ALERT_TYPES:
             return [], 0
 
+    norm_status: str | None = None
+    if status and status.strip():
+        norm_status = status.strip().lower()
+        if norm_status not in _p4.VALID_ALERT_STATUSES:
+            return [], 0
+
     cam_filter = camera_name.strip() if (camera_name and camera_name.strip()) else None
+    if allowed_cameras is not None and cam_filter and cam_filter not in allowed_cameras:
+        return [], 0
+
     from_filter = date_from.strip() if (date_from and date_from.strip()) else None
     to_filter: str | None = None
     if date_to and date_to.strip():
@@ -508,10 +594,13 @@ def query_alerts(
     )
     unacked_flag = 1 if unacknowledged_only else 0
 
+    allowed_json = json.dumps(allowed_cameras) if allowed_cameras is not None else None
     filter_params = (
         norm_sev,
         norm_sev,
         unacked_flag,
+        norm_status,
+        norm_status,
         cam_filter,
         cam_filter,
         norm_type,
@@ -524,6 +613,8 @@ def query_alerts(
         search_filter,
         search_filter,
         search_filter,
+        allowed_json,
+        allowed_json,
     )
     with db_connection() as conn:
         total = int(
@@ -532,6 +623,7 @@ def query_alerts(
                 SELECT COUNT(*) FROM alerts
                 WHERE (? IS NULL OR severity = ?)
                   AND (? = 0 OR acknowledged = 0)
+                  AND (? IS NULL OR COALESCE(status, 'new') = ?)
                   AND (? IS NULL OR camera_name = ?)
                   AND (? IS NULL OR alert_type = ?)
                   AND (? IS NULL OR timestamp >= ?)
@@ -542,6 +634,7 @@ def query_alerts(
                       OR camera_name LIKE ? ESCAPE '\\' COLLATE NOCASE
                       OR COALESCE(person_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
                   )
+                  AND (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
                 """,
                 filter_params,
             ).fetchone()[0]
@@ -551,6 +644,7 @@ def query_alerts(
             SELECT * FROM alerts
             WHERE (? IS NULL OR severity = ?)
               AND (? = 0 OR acknowledged = 0)
+              AND (? IS NULL OR COALESCE(status, 'new') = ?)
               AND (? IS NULL OR camera_name = ?)
               AND (? IS NULL OR alert_type = ?)
               AND (? IS NULL OR timestamp >= ?)
@@ -561,6 +655,7 @@ def query_alerts(
                   OR camera_name LIKE ? ESCAPE '\\' COLLATE NOCASE
                   OR COALESCE(person_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
               )
+              AND (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
             ORDER BY id DESC
             LIMIT ? OFFSET ?
             """,
@@ -575,7 +670,20 @@ def get_alert_by_id(alert_id: int) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def get_stats() -> dict[str, Any]:
+def get_stats(allowed_cameras: list[str] | None = None) -> dict[str, Any]:
+    if allowed_cameras is not None and len(allowed_cameras) == 0:
+        return {
+            "total": 0,
+            "critical": 0,
+            "high": 0,
+            "persons_detected": 0,
+            "motion_events": 0,
+            "unacknowledged": 0,
+            "last_alert": "None",
+        }
+    allowed_json = json.dumps(allowed_cameras) if allowed_cameras is not None else None
+    params = (allowed_json, allowed_json)
+
     with db_connection() as conn:
         agg = conn.execute(
             """
@@ -587,10 +695,17 @@ def get_stats() -> dict[str, Any]:
                 COALESCE(SUM(CASE WHEN alert_type = 'motion' THEN 1 ELSE 0 END), 0) AS motion,
                 COALESCE(SUM(CASE WHEN acknowledged = 0 THEN 1 ELSE 0 END), 0) AS unacked
             FROM alerts
-            """
+            WHERE (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
+            """,
+            params,
         ).fetchone()
         last_row = conn.execute(
-            "SELECT timestamp FROM alerts ORDER BY id DESC LIMIT 1"
+            """
+            SELECT timestamp FROM alerts
+            WHERE (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
+            ORDER BY id DESC LIMIT 1
+            """,
+            params,
         ).fetchone()
 
     return {
@@ -621,7 +736,7 @@ def _merge_intervals(intervals: list[tuple[datetime, datetime]]) -> float:
     return total
 
 
-def get_analytics(days: int = 14) -> dict[str, Any]:
+def get_analytics(days: int = 14, allowed_cameras: list[str] | None = None) -> dict[str, Any]:
     try:
         parsed_days = int(days) if days is not None else 14
     except (TypeError, ValueError):
@@ -639,23 +754,44 @@ def get_analytics(days: int = 14) -> dict[str, Any]:
         k: {} for k in day_keys
     }
 
+    if allowed_cameras is not None and len(allowed_cameras) == 0:
+        return {
+            "labels": day_keys,
+            "detections_per_day": [0] * len(day_keys),
+            "harmful_alerts": [0] * len(day_keys),
+            "unknown_faces": [0] * len(day_keys),
+            "watchlist_alerts": [0] * len(day_keys),
+            "camera_uptime": [0.0] * len(day_keys),
+            "totals": {
+                "detections": 0,
+                "harmful": 0,
+                "unknown_faces": 0,
+                "watchlist": 0,
+                "avg_camera_uptime": 0.0,
+            },
+        }
+
     start_str = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+    allowed_json = json.dumps(allowed_cameras) if allowed_cameras is not None else None
+
     with db_connection() as conn:
         alert_rows = conn.execute(
             """
             SELECT label, alert_type, severity, person_name, timestamp
             FROM alerts
             WHERE timestamp >= ?
+              AND (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
             """,
-            (start_str,),
+            (start_str, allowed_json, allowed_json),
         ).fetchall()
         footage_rows = conn.execute(
             """
             SELECT camera_name, started_at, ended_at
             FROM footage
             WHERE ended_at >= ?
+              AND (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
             """,
-            (start_str,),
+            (start_str, allowed_json, allowed_json),
         ).fetchall()
 
     for row in alert_rows:
@@ -720,9 +856,32 @@ def get_analytics(days: int = 14) -> dict[str, Any]:
     }
 
 
-def acknowledge_alert(alert_id: int) -> bool:
+def acknowledge_alert(alert_id: int, actor: str | None = None) -> bool:
+    now_str = _fmt_dt(_local_now())
     with db_connection() as conn:
-        cur = conn.execute("UPDATE alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
+        cur = conn.execute(
+            """
+            UPDATE alerts
+            SET acknowledged = 1,
+                status = CASE
+                    WHEN COALESCE(status, 'new') = 'resolved' THEN 'resolved'
+                    ELSE 'acknowledged'
+                END,
+                reviewed_by = COALESCE(?, reviewed_by),
+                reviewed_at = ?,
+                source_kind = 'human_reviewed'
+            WHERE id = ?
+            """,
+            (actor[:120] if actor else None, now_str, alert_id),
+        )
+        if cur.rowcount > 0 and actor:
+            conn.execute(
+                """
+                INSERT INTO alert_history (alert_id, actor, action, note, timestamp)
+                VALUES (?, ?, 'status:acknowledged', NULL, ?)
+                """,
+                (alert_id, actor[:120], now_str),
+            )
         return cur.rowcount > 0
 
 
@@ -858,10 +1017,17 @@ def query_footage(
     search: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    allowed_cameras: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     limit = _limit(limit, 30)
     safe_offset = _safe_offset(offset)
+    if allowed_cameras is not None and len(allowed_cameras) == 0:
+        return [], 0
+
     cam_filter = camera_name.strip() if (camera_name and camera_name.strip()) else None
+    if allowed_cameras is not None and cam_filter and cam_filter not in allowed_cameras:
+        return [], 0
+
     trig_filter = trigger.strip() if (trigger and trigger.strip()) else None
     from_filter = date_from.strip() if (date_from and date_from.strip()) else None
     to_filter: str | None = None
@@ -872,6 +1038,7 @@ def query_footage(
         f"%{_escape_like(search.strip())}%" if (search and search.strip()) else None
     )
 
+    allowed_json = json.dumps(allowed_cameras) if allowed_cameras is not None else None
     filter_params = (
         cam_filter,
         cam_filter,
@@ -884,6 +1051,8 @@ def query_footage(
         search_filter,
         search_filter,
         search_filter,
+        allowed_json,
+        allowed_json,
     )
     with db_connection() as conn:
         total = int(
@@ -899,6 +1068,7 @@ def query_footage(
                       OR COALESCE(camera_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
                       OR COALESCE(trigger, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
                   )
+                  AND (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
                 """,
                 filter_params,
             ).fetchone()[0]
@@ -915,6 +1085,7 @@ def query_footage(
                   OR COALESCE(camera_name, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
                   OR COALESCE(trigger, '') LIKE ? ESCAPE '\\' COLLATE NOCASE
               )
+              AND (? IS NULL OR camera_name IN (SELECT value FROM json_each(?)))
             ORDER BY id DESC
             LIMIT ? OFFSET ?
             """,
@@ -944,25 +1115,25 @@ def sync_configured_cameras(cameras_cfg: list[dict[str, Any]]) -> None:
             name = str(cam.get("name") or "").strip()
             if not name:
                 continue
-            source = config.redact_camera_source(cam.get("id", "0"))
+            raw_source = str(cam.get("id", "0"))
+            source = config.redact_camera_source(raw_source)
             cam_type = str(cam.get("type", "webcam"))
             conn.execute(
                 """
-                INSERT INTO cameras (name, source, camera_type, enabled, status, updated_at)
-                VALUES (?, ?, ?, 1, 'offline', ?)
-                ON CONFLICT(name) DO UPDATE SET
-                    source = excluded.source,
-                    camera_type = excluded.camera_type,
-                    updated_at = excluded.updated_at
+                INSERT INTO cameras (
+                    name, source, source_raw, camera_type, enabled, status, updated_at
+                )
+                VALUES (?, ?, ?, ?, 1, 'offline', ?)
+                ON CONFLICT(name) DO NOTHING
                 """,
-                (name, source, cam_type, now_str),
+                (name, source, raw_source, cam_type, now_str),
             )
 
 
 def get_cameras() -> list[dict[str, Any]]:
     with db_connection() as conn:
         rows = conn.execute("SELECT * FROM cameras ORDER BY id ASC").fetchall()
-    return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
+    return [_p4.parse_camera_row(r) for r in rows]
 
 
 def get_camera_by_name(name: str) -> dict[str, Any] | None:
@@ -970,7 +1141,7 @@ def get_camera_by_name(name: str) -> dict[str, Any] | None:
         row = conn.execute("SELECT * FROM cameras WHERE name = ?", (name,)).fetchone()
     if not row:
         return None
-    return {**dict(row), "enabled": bool(row["enabled"])}
+    return _p4.parse_camera_row(row)
 
 
 def set_camera_enabled(name: str, enabled: bool) -> bool:
@@ -1055,3 +1226,200 @@ def get_heartbeats() -> list[dict[str, Any]]:
     with db_connection() as conn:
         rows = conn.execute("SELECT * FROM system_heartbeat ORDER BY component ASC").fetchall()
     return [dict(r) for r in rows]
+
+
+# ── PHASE 4 FACADE EXPORTS ───────────────────────────────────
+
+VALID_ROLES = _p4.VALID_ROLES
+VALID_ALERT_STATUSES = _p4.VALID_ALERT_STATUSES
+
+
+def list_users() -> list[dict[str, Any]]:
+    return _p4.list_users(db_connection)
+
+
+def get_user_by_id(user_id: int) -> dict[str, Any] | None:
+    return _p4.get_user_by_id(db_connection, user_id)
+
+
+def create_user(
+    username: str,
+    password: str,
+    role: str = "viewer",
+    is_active: bool = True,
+    allowed_cameras: list[str] | None = None,
+) -> dict[str, Any]:
+    return _p4.create_user(
+        db_connection,
+        username=username,
+        password=password,
+        role=role,
+        is_active=is_active,
+        allowed_cameras=allowed_cameras,
+    )
+
+
+def update_user(
+    user_id: int,
+    *,
+    role: str | None = None,
+    is_active: bool | None = None,
+    allowed_cameras: list[str] | None = None,
+    password: str | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    return _p4.update_user(
+        db_connection,
+        user_id,
+        role=role,
+        is_active=is_active,
+        allowed_cameras=allowed_cameras,
+        password=password,
+    )
+
+
+def delete_user(user_id: int) -> bool:
+    return _p4.delete_user(db_connection, user_id)
+
+
+def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
+    return _p4.authenticate_user(db_connection, username, password)
+
+
+def revoke_user_sessions(*, user_id: int | None = None, username: str | None = None) -> int:
+    return _p4.revoke_user_sessions(db_connection, user_id=user_id, username=username)
+
+
+def get_camera_runtime_source(name: str) -> tuple[int | str | None, str]:
+    return _p4.get_camera_runtime_source(db_connection, name)
+
+
+def upsert_camera_config(
+    *,
+    name: str,
+    source: Any,
+    camera_type: str = "webcam",
+    settings: dict[str, Any] | None = None,
+    enabled: bool = True,
+    existing_name: str | None = None,
+    only_create: bool = False,
+) -> dict[str, Any]:
+    return _p4.upsert_camera_config(
+        db_connection,
+        name=name,
+        source=source,
+        camera_type=camera_type,
+        settings=settings,
+        enabled=enabled,
+        existing_name=existing_name,
+        only_create=only_create,
+    )
+
+
+def delete_camera_config(name: str) -> bool:
+    return _p4.delete_camera_config(db_connection, name)
+
+
+def list_zones(
+    camera_name: str | None = None,
+    allowed_cameras: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    return _p4.list_zones(db_connection, camera_name=camera_name, allowed_cameras=allowed_cameras)
+
+
+def get_zone(zone_id: int) -> dict[str, Any] | None:
+    return _p4.get_zone(db_connection, zone_id)
+
+
+def create_zone(
+    *,
+    camera_name: str,
+    name: str,
+    zone_type: str,
+    points: Any,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    return _p4.create_zone(
+        db_connection,
+        camera_name=camera_name,
+        name=name,
+        zone_type=zone_type,
+        points=points,
+        enabled=enabled,
+    )
+
+
+def update_zone(
+    zone_id: int,
+    *,
+    name: str | None = None,
+    zone_type: str | None = None,
+    points: Any = None,
+    enabled: bool | None = None,
+) -> dict[str, Any] | None:
+    return _p4.update_zone(
+        db_connection,
+        zone_id,
+        name=name,
+        zone_type=zone_type,
+        points=points,
+        enabled=enabled,
+    )
+
+
+def delete_zone(zone_id: int) -> tuple[bool, str | None]:
+    return _p4.delete_zone(db_connection, zone_id)
+
+
+def update_alert_status(
+    alert_id: int,
+    status: str,
+    actor: str,
+    note: str | None = None,
+) -> dict[str, Any] | None:
+    return _p4.update_alert_status(db_connection, alert_id, status, actor, note=note)
+
+
+def add_alert_note(alert_id: int, actor: str, note: str) -> dict[str, Any] | None:
+    return _p4.add_alert_note(db_connection, alert_id, actor, note)
+
+
+def bulk_acknowledge_alerts(
+    alert_ids: list[int],
+    actor: str,
+    note: str | None = None,
+) -> int:
+    return _p4.bulk_acknowledge_alerts(db_connection, alert_ids, actor, note=note)
+
+
+def get_alert_history(alert_id: int) -> list[dict[str, Any]]:
+    return _p4.get_alert_history(db_connection, alert_id)
+
+
+def get_notification_settings() -> dict[str, Any]:
+    return _p4.get_notification_settings(db_connection)
+
+
+def update_notification_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    return _p4.update_notification_settings(db_connection, payload)
+
+
+def record_notification_log(
+    *,
+    channel: str,
+    subject: str,
+    severity: str,
+    status: str,
+    detail: str | None = None,
+) -> int:
+    return _p4.record_notification_log(
+        db_connection,
+        channel=channel,
+        subject=subject,
+        severity=severity,
+        status=status,
+        detail=detail,
+    )
+
+
+def get_notification_logs(limit: int = 50) -> list[dict[str, Any]]:
+    return _p4.get_notification_logs(db_connection, limit=limit)

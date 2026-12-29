@@ -8,13 +8,17 @@ import {
   useState,
 } from 'react';
 import { api, setApiCsrfToken, setUnauthorizedHandler } from '../api/client';
-import type { ClientConfig } from '../types/api';
+import type { ClientConfig, SessionUser, UserRole } from '../types/api';
 
 export type AuthState = 'loading' | 'authenticated' | 'unauthenticated';
 
 interface AuthContextValue {
   status: AuthState;
   config: ClientConfig | null;
+  user: SessionUser | null;
+  role: UserRole;
+  isAdmin: boolean;
+  canOperate: boolean;
   error: string | null;
   login: (adminId: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -54,18 +58,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     setUnauthorizedHandler(() => {
       seqRef.current += 1;
       setStatus('unauthenticated');
-      setConfig((prev) => (prev ? { ...prev, authenticated: false, csrf_token: undefined } : prev));
+      setConfig((prev) =>
+        prev ? { ...prev, authenticated: false, csrf_token: undefined, user: undefined } : prev,
+      );
     });
     void refreshConfig();
-    return () => setUnauthorizedHandler(null);
+    return () => {
+      controller.abort();
+      setUnauthorizedHandler(null);
+    };
   }, [refreshConfig]);
 
   const login = useCallback(
     async (adminId: string, password: string) => {
+      const reqId = ++seqRef.current;
       const res = await api.login(adminId, password);
+      if (reqId !== seqRef.current) return;
       setApiCsrfToken(res.csrf_token || '');
       const cfg = await refreshConfig();
       if (cfg && cfg.auth_required && !cfg.authenticated) {
@@ -86,13 +98,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setApiCsrfToken('');
       setStatus('unauthenticated');
-      setConfig((prev) => (prev ? { ...prev, authenticated: false, csrf_token: undefined } : prev));
+      setConfig((prev) =>
+        prev ? { ...prev, authenticated: false, csrf_token: undefined, user: undefined } : prev,
+      );
     }
   }, []);
 
+  const user: SessionUser | null = config?.user ?? null;
+  const role: UserRole = user?.role ?? 'viewer';
+  const isAdmin = role === 'admin';
+  const canOperate = role === 'admin' || role === 'operator';
+
   const value = useMemo(
-    () => ({ status, config, error, login, logout, refreshConfig }),
-    [status, config, error, login, logout, refreshConfig],
+    () => ({
+      status,
+      config,
+      user,
+      role,
+      isAdmin,
+      canOperate,
+      error,
+      login,
+      logout,
+      refreshConfig,
+    }),
+    [status, config, user, role, isAdmin, canOperate, error, login, logout, refreshConfig],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

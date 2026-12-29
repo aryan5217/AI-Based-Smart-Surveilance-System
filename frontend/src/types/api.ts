@@ -1,6 +1,17 @@
 export type Severity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
-export type AlertType = 'detection' | 'weapon' | 'face' | 'motion';
+export type AlertType = 'detection' | 'weapon' | 'face' | 'motion' | 'system';
 export type AccessLevel = 'authorized' | 'watchlist' | 'suspicious' | 'banned' | 'criminal';
+export type UserRole = 'admin' | 'operator' | 'viewer';
+export type AlertStatus = 'new' | 'acknowledged' | 'resolved';
+export type ZoneType = 'roi' | 'restricted' | 'privacy_mask';
+export type NotificationChannel = 'in_app' | 'email' | 'ntfy' | 'telegram';
+
+export interface SessionUser {
+  id: number | null;
+  username: string;
+  role: UserRole;
+  allowed_cameras: string[];
+}
 
 export interface ClientConfig {
   app_name: string;
@@ -10,18 +21,38 @@ export interface ClientConfig {
   camera_name?: string;
   stream_url?: string;
   csrf_token?: string;
+  user?: SessionUser;
 }
 
 export interface AuthStatusResponse {
   authenticated: boolean;
   auth_required: boolean;
   csrf_token?: string;
+  user?: SessionUser;
 }
 
 export interface LoginResponse {
   status: string;
   authenticated: boolean;
   csrf_token: string;
+  user?: SessionUser;
+}
+
+export interface CameraSchedule {
+  enabled: boolean;
+  start: string;
+  end: string;
+  days: number[];
+}
+
+export interface CameraSettings {
+  person_conf: number;
+  general_conf: number;
+  motion_sensitivity: number;
+  detection_categories: string[];
+  reconnect_delay: number;
+  monitoring_schedule: CameraSchedule;
+  recording_schedule: CameraSchedule;
 }
 
 export interface CameraItem {
@@ -39,10 +70,38 @@ export interface CameraItem {
   last_frame_at?: string | null;
   last_error?: string | null;
   updated_at?: string;
+  settings?: CameraSettings;
+  zone_count?: number;
 }
 
 export interface CamerasResponse {
   cameras: CameraItem[];
+  count: number;
+}
+
+export interface CameraTestResult {
+  reachable: boolean;
+  source: string;
+  type: string;
+  width: number;
+  height: number;
+  latency_ms: number;
+  message: string;
+}
+
+export interface ZoneItem {
+  id: number;
+  camera_name: string;
+  name: string;
+  zone_type: ZoneType;
+  points: [number, number][];
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ZonesResponse {
+  zones: ZoneItem[];
   count: number;
 }
 
@@ -60,6 +119,12 @@ export interface AlertItem {
   footage_id?: number | null;
   timestamp: string;
   acknowledged: number | boolean;
+  status?: AlertStatus | string;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  resolution_note?: string | null;
+  zone_name?: string | null;
+  source_kind?: string | null;
 }
 
 export interface AlertsResponse {
@@ -69,6 +134,149 @@ export interface AlertsResponse {
   limit: number;
   offset: number;
   has_more: boolean;
+}
+
+export interface AlertHistoryItem {
+  id: number;
+  alert_id: number;
+  actor: string;
+  action: string;
+  note?: string | null;
+  timestamp: string;
+}
+
+export interface AlertHistoryResponse {
+  history: AlertHistoryItem[];
+  count: number;
+}
+
+export interface UserAccount {
+  id: number;
+  username: string;
+  role: UserRole;
+  is_active: boolean;
+  allowed_cameras: string[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface UsersResponse {
+  users: UserAccount[];
+  count: number;
+  primary_admin: string;
+  roles: UserRole[];
+}
+
+export interface NotificationSettings {
+  in_app_enabled: boolean;
+  email_enabled: boolean;
+  email_receiver: string;
+  email_configured: boolean;
+  telegram_enabled: boolean;
+  telegram_chat_id: string;
+  telegram_configured: boolean;
+  ntfy_enabled: boolean;
+  ntfy_url: string;
+  ntfy_topic: string;
+  min_severity: Severity | string;
+  event_types: string[];
+  cooldown_sec: number;
+  include_snapshot: boolean;
+  updated_at?: string;
+}
+
+export interface NotificationSettingsResponse {
+  settings: NotificationSettings;
+  can_edit: boolean;
+}
+
+export interface NotificationLogItem {
+  id: number;
+  channel: string;
+  subject: string;
+  severity: string;
+  status: string;
+  detail?: string | null;
+  timestamp: string;
+}
+
+export interface NotificationLogsResponse {
+  logs: NotificationLogItem[];
+  count: number;
+}
+
+export interface NotificationTestResult {
+  ok: boolean;
+  channel: string;
+  message: string;
+}
+
+export interface DemoCamera {
+  name: string;
+  label: string;
+  source: string;
+  status: string;
+  enabled: boolean;
+  fps: number;
+  ai_fps: number;
+  simulated: boolean;
+  stream_url: string;
+}
+
+export interface DemoAlert {
+  id: number;
+  camera_name: string;
+  label: string;
+  confidence: number;
+  alert_type: string;
+  severity: Severity | string;
+  status: AlertStatus | string;
+  note?: string | null;
+  timestamp: string;
+  simulated: boolean;
+}
+
+export interface DemoRecording {
+  id: number;
+  camera_name: string;
+  filename: string;
+  trigger: string;
+  started_at: string;
+  ended_at: string;
+  size_kb: number;
+  simulated: boolean;
+  video_url: string;
+}
+
+export interface DemoRoleProfile {
+  key: UserRole;
+  username: string;
+  role: UserRole;
+  label: string;
+  permissions: string;
+  allowed_cameras: string[];
+}
+
+export interface DemoOverviewResponse {
+  mode: string;
+  isolated: boolean;
+  simulated: boolean;
+  notice: string;
+  active_role: DemoRoleProfile;
+  role_profiles: DemoRoleProfile[];
+  cameras: DemoCamera[];
+  alerts: DemoAlert[];
+  recordings: DemoRecording[];
+  analytics: {
+    labels: string[];
+    detections_per_day: number[];
+    high_severity_per_day: number[];
+    totals: {
+      total_alerts: number;
+      open_alerts: number;
+      cameras_online: number;
+    };
+  };
 }
 
 export interface StorageUsage {

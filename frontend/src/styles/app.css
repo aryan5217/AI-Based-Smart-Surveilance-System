@@ -1217,6 +1217,198 @@ body {
   transition: transform var(--dur-short) var(--ease-out);
 }
 
+/* ── Phase 4: Forms, Polygon Zone Editor, History, Demo Mode ─ */
+.form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-md);
+}
+
+.form-grid--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.checkbox-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm) var(--space-md);
+}
+
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-height: 24px;
+  font-size: var(--text-sm);
+  color: var(--color-ink);
+  cursor: pointer;
+}
+
+.fieldset-clean {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.zone-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--color-stage);
+  border-radius: var(--radius-control);
+  border: var(--rule-hair) solid var(--color-rule-strong);
+  overflow: hidden;
+  user-select: none;
+}
+
+.zone-stage__img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.zone-stage__svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+  display: block;
+}
+
+.zone-stage__svg--readonly {
+  cursor: default;
+}
+
+.zone-stage__grid {
+  stroke: var(--color-stage-grid);
+  stroke-width: 1.5;
+  opacity: 0.5;
+}
+
+.zone-poly {
+  stroke-width: 3.5;
+  fill-opacity: 0.22;
+}
+
+.zone-poly--roi {
+  fill: var(--color-stage-accent);
+  stroke: var(--color-stage-accent);
+}
+
+.zone-poly--restricted {
+  fill: var(--color-stage-danger);
+  stroke: var(--color-stage-danger);
+  stroke-dasharray: 16 8;
+}
+
+.zone-poly--privacy {
+  fill: var(--color-stage);
+  fill-opacity: 0.9;
+  stroke: var(--color-stage-warning);
+  stroke-dasharray: 10 6;
+}
+
+.zone-poly--disabled {
+  opacity: 0.35;
+}
+
+.zone-draft {
+  fill: var(--color-stage-accent);
+  fill-opacity: 0.16;
+  stroke: var(--color-stage-accent);
+  stroke-width: 3.5;
+  stroke-dasharray: 12 8;
+}
+
+.zone-vertex {
+  fill: var(--color-stage-ink);
+  stroke: var(--color-stage-accent);
+  stroke-width: 3;
+}
+
+.zone-label-text {
+  fill: var(--color-stage-ink);
+  stroke: var(--color-stage);
+  stroke-width: 5px;
+  paint-order: stroke;
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: var(--weight-medium);
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: var(--rule-hair) solid var(--color-rule);
+  padding: var(--space-sm) var(--space-2xs) var(--space-2xs);
+}
+
+.history-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  padding: var(--space-xs) var(--space-sm);
+  background: var(--color-paper-3);
+  border-radius: var(--radius-control);
+  font-size: var(--text-xs);
+}
+
+.history-item__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  color: var(--color-muted);
+}
+
+.history-item__actor {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.demo-banner {
+  border-color: var(--color-warning);
+}
+
+.toolbar-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.toolbar-inline > .input {
+  flex: 1 1 160px;
+  width: auto;
+}
+
+.align-right {
+  text-align: right;
+}
+
+.table-select-col {
+  width: 36px;
+}
+
 /* ── Responsive breakpoints (320px to 1920px) ──────────────── */
 @media (max-width: 72rem) {
   .kpi-grid {
@@ -1267,8 +1459,13 @@ body {
     --gutter: 16px;
   }
 
+  .topbar__role-chip {
+    display: none;
+  }
+
   .kpi-grid,
-  .kv-list {
+  .kv-list,
+  .form-grid--2 {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -1306,6 +1503,15 @@ body {
     --color-ink-2: oklch(30% 0.010 240);
     --color-muted: oklch(42% 0.010 240);
     --color-rule: oklch(80% 0.008 240);
+    --color-accent: oklch(42% 0.15 238);
+    --color-accent-text: oklch(40% 0.15 238);
+    --color-success: oklch(40% 0.13 152);
+    --color-success-tint: oklch(40% 0.13 152 / 0.10);
+    --color-warning: oklch(40% 0.13 72);
+    --color-warning-tint: oklch(50% 0.14 76 / 0.12);
+    --color-danger: oklch(41% 0.19 25);
+    --color-danger-tint: oklch(41% 0.19 25 / 0.10);
+    --color-info-tint: oklch(42% 0.14 238 / 0.10);
   }
 
   .sidebar,

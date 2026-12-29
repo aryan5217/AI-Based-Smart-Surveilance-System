@@ -221,6 +221,11 @@ class VideoRecorder:
         with self._lock:
             return self._writer is not None
 
+    def clear_prebuffer(self) -> None:
+        """Flush buffered pre-event frames (e.g. immediately when privacy masks change)."""
+        with self._lock:
+            self.prebuffer.clear()
+
     def _open_writer_locked(self, frame: Any, tag: str, include_prebuffer: bool = True) -> Any:
         global _cached_codec, _probe_failed_at
         h, w = frame.shape[:2]

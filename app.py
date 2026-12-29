@@ -42,6 +42,7 @@ import config
 import database as db
 from sentinel.events import event_bus, format_sse
 from sentinel.health import collect_system_health
+from sentinel.routes_phase4 import register_phase4_routes
 from sentinel.storage import get_storage_usage, run_retention_sweep
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
@@ -262,11 +263,95 @@ def _current_csrf_token() -> str:
     return ""
 
 
+def _current_role() -> str:
+    if not config.AUTH_REQUIRED:
+        return "admin"
+    active = getattr(g, "active_session", None)
+    if not active:
+        return "viewer"
+    role = active.get("role")
+    return str(role) if role in db.VALID_ROLES else "viewer"
+
+
+def _current_actor() -> str:
+    active = getattr(g, "active_session", None)
+    if active and active.get("admin_id"):
+        return str(active["admin_id"])
+    return config.ADMIN_ID
+
+
+def _current_user_id() -> int | None:
+    active = getattr(g, "active_session", None)
+    if active and active.get("user_id") is not None:
+        return int(active["user_id"])
+    return None
+
+
+def _current_user_payload() -> dict[str, object]:
+    if not config.AUTH_REQUIRED:
+        return {
+            "id": None,
+            "username": config.ADMIN_ID,
+            "role": "admin",
+            "allowed_cameras": [],
+        }
+    active = getattr(g, "active_session", None)
+    if not active:
+        return {"id": None, "username": "", "role": "viewer", "allowed_cameras": []}
+    return {
+        "id": active.get("user_id"),
+        "username": str(active.get("admin_id") or ""),
+        "role": str(active.get("role") or "admin"),
+        "allowed_cameras": list(active.get("allowed_cameras") or []),
+    }
+
+
+def _allowed_cameras_scope() -> list[str] | None:
+    """Return None for unrestricted roles (admin/operator) or explicit allowlist for viewer."""
+    if _current_role() in ("admin", "operator"):
+        return None
+    active = getattr(g, "active_session", None)
+    if not active:
+        return []
+    return list(active.get("allowed_cameras") or [])
+
+
+def _can_access_camera(cam_name: str) -> bool:
+    scope = _allowed_cameras_scope()
+    if scope is None:
+        return True
+    return cam_name in scope
+
+
+def _require_roles(*roles: str):
+    role = _current_role()
+    if role in roles:
+        return None
+    _audit(
+        "rbac_denied",
+        "denied",
+        detail=f"role={role} required={','.join(roles)}",
+    )
+    return jsonify({"error": "Insufficient permissions for this action"}), 403
+
+
 def _session_still_valid(sid: str | None) -> bool:
     """Re-verify an active session during long-lived streams/SSE so logout stops delivery."""
     if not config.AUTH_REQUIRED:
         return True
     return db.get_active_session(sid) is not None
+
+
+def _session_can_access_camera(sid: str | None, cam_name: str) -> bool:
+    """Re-verify both session validity and live camera RBAC scope for long-lived streams."""
+    if not config.AUTH_REQUIRED:
+        return True
+    active = db.get_active_session(sid)
+    if not active:
+        return False
+    if active.get("role") in ("admin", "operator"):
+        return True
+    return cam_name in (active.get("allowed_cameras") or [])
 
 
 def _offset_arg(name: str = "offset") -> int:
@@ -452,7 +537,7 @@ def create_app(
         origins=config.CORS_ALLOWED_ORIGINS,
         supports_credentials=True,
         allow_headers=["Content-Type", "X-CSRF-Token"],
-        methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     )
 
     os.makedirs(flask_app.static_folder, exist_ok=True)
@@ -599,10 +684,13 @@ def create_app(
 
     @flask_app.route("/live")
     @flask_app.route("/cameras")
+    @flask_app.route("/zones")
     @flask_app.route("/alerts")
     @flask_app.route("/recordings")
     @flask_app.route("/analytics")
     @flask_app.route("/health")
+    @flask_app.route("/users")
+    @flask_app.route("/demo")
     @flask_app.route("/settings")
     @flask_app.route("/login")
     def spa_route():
@@ -637,12 +725,23 @@ def create_app(
             "biometrics_enabled": config.BIOMETRICS_ENABLED,
         }
         if authed:
-            camera_name = config.CAMERAS[0]["name"] if config.CAMERAS else "CAM-01"
+            scope = _allowed_cameras_scope()
+            all_cams = db.get_cameras()
+            if scope is not None:
+                visible_cams = [c for c in all_cams if c["name"] in scope]
+            else:
+                visible_cams = all_cams
+            camera_name = (
+                visible_cams[0]["name"]
+                if visible_cams
+                else (config.CAMERAS[0]["name"] if (config.CAMERAS and scope is None) else "")
+            )
             payload["camera_name"] = camera_name
             payload["stream_url"] = (
-                f"/api/stream/{urllib.parse.quote(camera_name, safe='')}"
+                f"/api/stream/{urllib.parse.quote(camera_name, safe='')}" if camera_name else ""
             )
             payload["csrf_token"] = _current_csrf_token()
+            payload["user"] = _current_user_payload()
         return jsonify(payload)
 
     @flask_app.route("/api/auth/status", methods=["GET"])
@@ -654,6 +753,7 @@ def create_app(
         }
         if authed:
             payload["csrf_token"] = _current_csrf_token()
+            payload["user"] = _current_user_payload()
         return jsonify(payload)
 
     @flask_app.route("/api/auth/login", methods=["POST"])
@@ -670,27 +770,44 @@ def create_app(
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({"error": "JSON object required"}), 400
-        admin_id = str(data.get("admin_id", "")).strip()
+        username = str(data.get("username") or data.get("admin_id") or "").strip()
         password = str(data.get("password", ""))
 
-        if config.verify_admin_credentials(admin_id, password):
+        user = db.authenticate_user(username, password)
+        if user is not None:
             _login_limiter.clear(ip)
             session.clear()
-            sess = db.create_session(admin_id or config.ADMIN_ID)
+            sess = db.create_session(
+                user["username"],
+                role=user["role"],
+                user_id=user["id"],
+                allowed_cameras=user["allowed_cameras"],
+            )
             session["sid"] = sess["sid"]
             session.permanent = True
-            _audit("login", "success", actor=sess["admin_id"])
+            _audit(
+                "login",
+                "success",
+                actor=sess["admin_id"],
+                detail=f"role={sess['role']}",
+            )
             return jsonify(
                 {
                     "status": "ok",
                     "authenticated": True,
                     "csrf_token": sess["csrf_token"],
+                    "user": {
+                        "id": user["id"],
+                        "username": user["username"],
+                        "role": user["role"],
+                        "allowed_cameras": user["allowed_cameras"],
+                    },
                 }
             )
 
         _login_limiter.record_failure(ip)
-        _audit("login", "failure", actor=admin_id or "unknown")
-        return jsonify({"error": "Invalid admin ID or password"}), 401
+        _audit("login", "failure", actor=username or "unknown")
+        return jsonify({"error": "Invalid credentials or account deactivated"}), 401
 
     @flask_app.route("/api/auth/logout", methods=["POST"])
     def logout():
@@ -707,10 +824,15 @@ def create_app(
     def proxy_live_stream(cam_name: str):
         decoded_name = urllib.parse.unquote(cam_name).strip()
         valid_cameras = {c["name"] for c in config.CAMERAS}
+        for row in db.get_cameras():
+            valid_cameras.add(row["name"])
         if camera_manager is not None and camera_manager.has_camera(decoded_name):
             valid_cameras.add(decoded_name)
         if decoded_name not in valid_cameras:
             return jsonify({"error": "Camera not found"}), 404
+        if not _can_access_camera(decoded_name):
+            _audit("stream_access", "denied", resource=f"/api/stream/{decoded_name}")
+            return jsonify({"error": "Forbidden"}), 403
 
         if not _stream_semaphore.acquire(blocking=False):
             return jsonify({"error": "Maximum concurrent stream viewers reached"}), 503
@@ -729,11 +851,11 @@ def create_app(
                         now = time.monotonic()
                         if now - last_check >= check_interval:
                             last_check = now
-                            if not _session_still_valid(sid):
+                            if not _session_can_access_camera(sid, decoded_name):
                                 break
                         frame_bytes = camera_manager.get_latest_frame(decoded_name)
                         if frame_bytes:
-                            if not _session_still_valid(sid):
+                            if not _session_can_access_camera(sid, decoded_name):
                                 break
                             yield (
                                 b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
@@ -783,21 +905,21 @@ def create_app(
                     now = time.monotonic()
                     if now - last_check >= check_interval:
                         last_check = now
-                        if not _session_still_valid(sid):
+                        if not _session_can_access_camera(sid, decoded_name):
                             break
                     try:
                         chunk = read_fn(_STREAM_CHUNK_BYTES)
                     except TimeoutError:
                         last_check = time.monotonic()
-                        if not _session_still_valid(sid):
+                        if not _session_can_access_camera(sid, decoded_name):
                             break
                         continue
                     except (OSError, http.client.HTTPException):
                         break
                     if not chunk:
                         break
-                    # Always re-verify session immediately before delivering an upstream chunk
-                    if not _session_still_valid(sid):
+                    # Always re-verify session and camera scope before delivering chunk
+                    if not _session_can_access_camera(sid, decoded_name):
                         break
                     last_check = time.monotonic()
                     yield chunk
@@ -814,7 +936,7 @@ def create_app(
 
     @flask_app.route("/api/events", methods=["GET"])
     def stream_events():
-        """Authenticated Server-Sent Events stream with active session revocation checks."""
+        """Authenticated Server-Sent Events stream with live session & Viewer RBAC filtering."""
         if not _stream_semaphore.acquire(blocking=False):
             return jsonify({"error": "Maximum concurrent event streams reached"}), 503
 
@@ -838,7 +960,10 @@ def create_app(
                     },
                 )
                 while True:
-                    if not _session_still_valid(sid):
+                    active_sess = (
+                        db.get_active_session(sid) if config.AUTH_REQUIRED else {"role": "admin"}
+                    )
+                    if active_sess is None:
                         break
                     try:
                         msg = sub_queue.get(timeout=poll_timeout)
@@ -850,8 +975,16 @@ def create_app(
                         continue
                     if msg is None:
                         break
-                    if not _session_still_valid(sid):
+                    active_sess = (
+                        db.get_active_session(sid) if config.AUTH_REQUIRED else {"role": "admin"}
+                    )
+                    if active_sess is None:
                         break
+                    if active_sess.get("role") == "viewer":
+                        ev_cam = (msg.get("data") or {}).get("camera_name")
+                        allowed = active_sess.get("allowed_cameras") or []
+                        if ev_cam and ev_cam not in allowed:
+                            continue
                     yield format_sse(msg["event"], msg["data"])
             finally:
                 cleanup()
@@ -874,10 +1007,16 @@ def create_app(
             cams = camera_manager.camera_statuses()
         else:
             cams = db.get_cameras()
+        scope = _allowed_cameras_scope()
+        if scope is not None:
+            cams = [c for c in cams if c.get("name") in scope]
         return jsonify({"cameras": cams, "count": len(cams)})
 
     @flask_app.route("/api/cameras/<path:cam_name>/state", methods=["PATCH", "POST"])
     def set_camera_state(cam_name: str):
+        denied = _require_roles("admin", "operator")
+        if denied:
+            return denied
         decoded_name = urllib.parse.unquote(cam_name).strip()
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
@@ -916,16 +1055,32 @@ def create_app(
 
     @flask_app.route("/api/system/health", methods=["GET"])
     def system_health():
-        return jsonify(
-            collect_system_health(
-                camera_manager=camera_manager,
-                model_manager=model_manager,
-                notifier=notifier,
-            )
+        payload = collect_system_health(
+            camera_manager=camera_manager,
+            model_manager=model_manager,
+            notifier=notifier,
         )
+        scope = _allowed_cameras_scope()
+        if scope is not None:
+            cam_block = payload.get("cameras")
+            if isinstance(cam_block, dict) and isinstance(cam_block.get("items"), list):
+                filtered = [c for c in cam_block["items"] if c.get("name") in scope]
+                payload["cameras"] = {
+                    "total": len(filtered),
+                    "enabled": sum(1 for c in filtered if bool(c.get("enabled", True))),
+                    "online": sum(1 for c in filtered if c.get("status") == "online"),
+                    "items": filtered,
+                }
+            elif isinstance(cam_block, list):
+                payload["cameras"] = [c for c in cam_block if c.get("name") in scope]
+            payload.pop("notifications", None)
+        return jsonify(payload)
 
     @flask_app.route("/api/storage/retention/run", methods=["POST"])
     def trigger_retention():
+        denied = _require_roles("admin")
+        if denied:
+            return denied
         if camera_manager is not None:
             result = run_retention_sweep(active_files=camera_manager.active_recording_paths)
         else:
@@ -951,6 +1106,7 @@ def create_app(
         search = request.args.get("search")
         camera_name = request.args.get("camera")
         alert_type = request.args.get("type")
+        status_filter = request.args.get("status")
         date_from = request.args.get("from")
         date_to = request.args.get("to")
         alerts, total = db.query_alerts(
@@ -961,8 +1117,10 @@ def create_app(
             search=search,
             camera_name=camera_name,
             alert_type=alert_type,
+            status=status_filter,
             date_from=date_from,
             date_to=date_to,
+            allowed_cameras=_allowed_cameras_scope(),
         )
         return jsonify(
             {
@@ -980,6 +1138,9 @@ def create_app(
         alert = db.get_alert_by_id(alert_id)
         if not alert or not alert.get("snapshot_path"):
             return jsonify({"error": "Snapshot not found"}), 404
+        if not _can_access_camera(str(alert.get("camera_name") or "")):
+            _audit("snapshot_read", "denied", detail=f"RBAC blocked snapshot for alert={alert_id}")
+            return jsonify({"error": "Forbidden"}), 403
         full_path, status = _resolve_within_status(
             config.SNAPSHOTS_DIR, alert.get("snapshot_path"), ALLOWED_IMAGE_EXTS
         )
@@ -1060,7 +1221,10 @@ def create_app(
 
     @flask_app.route("/api/alerts/acknowledge/<int:alert_id>", methods=["POST"])
     def acknowledge(alert_id: int):
-        updated = db.acknowledge_alert(alert_id)
+        denied = _require_roles("admin", "operator")
+        if denied:
+            return denied
+        updated = db.acknowledge_alert(alert_id, actor=_current_actor())
         if not updated:
             return jsonify({"error": "Alert not found"}), 404
         _audit("alert_acknowledge", "success", resource=f"/api/alerts/{alert_id}")
@@ -1068,6 +1232,9 @@ def create_app(
 
     @flask_app.route("/api/alerts/clear", methods=["POST"])
     def clear_alerts():
+        denied = _require_roles("admin")
+        if denied:
+            return denied
         deleted = db.clear_alerts()
         _audit("alerts_clear", "success", detail=f"deleted={deleted}")
         return jsonify({"status": "cleared", "deleted": deleted})
@@ -1075,6 +1242,9 @@ def create_app(
     # ── AUDIT LOGS ───────────────────────────────────────────
     @flask_app.route("/api/audit-logs", methods=["GET"])
     def list_audit_logs():
+        denied = _require_roles("admin")
+        if denied:
+            return denied
         limit = _limit_arg("limit", 100)
         logs = db.get_audit_logs(limit=limit)
         return jsonify({"logs": logs, "count": len(logs)})
@@ -1082,13 +1252,18 @@ def create_app(
     # ── STATS & ANALYTICS ────────────────────────────────────
     @flask_app.route("/api/stats", methods=["GET"])
     def get_stats():
-        stats = db.get_stats()
+        scope = _allowed_cameras_scope()
+        stats = db.get_stats(allowed_cameras=scope)
         cams = (
             camera_manager.camera_statuses()
             if camera_manager is not None
             else db.get_cameras()
         )
-        stats["cameras_configured"] = len(cams) if cams else len(config.CAMERAS)
+        if scope is not None:
+            cams = [c for c in cams if c.get("name") in scope]
+        stats["cameras_configured"] = (
+            len(cams) if (cams or scope is not None) else len(config.CAMERAS)
+        )
         stats["cameras_enabled"] = sum(1 for c in cams if bool(c.get("enabled", True)))
         stats["cameras_active"] = sum(1 for c in cams if c.get("status") == "online")
         stats["server_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1100,7 +1275,7 @@ def create_app(
     @flask_app.route("/api/analytics", methods=["GET"])
     def get_analytics():
         days = request.args.get("days", 14, type=int)
-        return jsonify(db.get_analytics(days=days))
+        return jsonify(db.get_analytics(days=days, allowed_cameras=_allowed_cameras_scope()))
 
     # ── FOOTAGE ──────────────────────────────────────────────
     @flask_app.route("/api/footage", methods=["GET"])
@@ -1115,6 +1290,7 @@ def create_app(
             search=request.args.get("search"),
             date_from=request.args.get("from"),
             date_to=request.args.get("to"),
+            allowed_cameras=_allowed_cameras_scope(),
         )
         # Never expose raw server filesystem paths in list responses
         sanitized = [
@@ -1146,6 +1322,9 @@ def create_app(
         footage = db.get_footage_by_id(footage_id)
         if not footage:
             return jsonify({"error": "Footage not found"}), 404
+        if not _can_access_camera(str(footage.get("camera_name") or "")):
+            _audit("footage_read", "denied", detail=f"RBAC blocked footage id={footage_id}")
+            return jsonify({"error": "Forbidden"}), 403
 
         full_path, status = _resolve_within_status(
             config.FOOTAGE_DIR, footage.get("filepath"), ALLOWED_VIDEO_EXTS
@@ -1167,6 +1346,14 @@ def create_app(
         footage = db.get_footage_by_id(footage_id)
         if not footage:
             return jsonify({"error": "Footage not found"}), 404
+        cam_owner = str(footage.get("camera_name") or "")
+        if not _can_access_camera(cam_owner):
+            _audit(
+                "footage_stream",
+                "denied",
+                detail=f"RBAC blocked footage stream id={footage_id}",
+            )
+            return jsonify({"error": "Forbidden"}), 403
 
         full_path, status = _resolve_within_status(
             config.FOOTAGE_DIR, footage.get("filepath"), ALLOWED_VIDEO_EXTS
@@ -1206,7 +1393,7 @@ def create_app(
                     now = time.monotonic()
                     if now - last_check >= check_interval:
                         last_check = now
-                        if not _session_still_valid(sid):
+                        if not _session_can_access_camera(sid, cam_owner):
                             break
                     ok, frame = cap.read()
                     if not ok:
@@ -1237,7 +1424,7 @@ def create_app(
 
     @flask_app.route("/footage/<path:filename>")
     def stream_footage(filename: str):
-        """Stream a recorded video clip strictly within FOOTAGE_DIR."""
+        """Stream a recorded video clip strictly within FOOTAGE_DIR with Viewer RBAC check."""
         full_path, status = _resolve_within_status(
             config.FOOTAGE_DIR, filename, ALLOWED_VIDEO_EXTS
         )
@@ -1246,10 +1433,21 @@ def create_app(
             return jsonify({"error": "Video not found"}), 404
         if not full_path:
             return jsonify({"error": "Video not found"}), 404
+        scope = _allowed_cameras_scope()
+        if scope is not None:
+            target_base = os.path.basename(full_path)
+            permitted_rows, _ = db.query_footage(limit=config.MAX_API_LIMIT, allowed_cameras=scope)
+            allowed_files = {os.path.basename(r.get("filepath") or "") for r in permitted_rows}
+            if target_base not in allowed_files:
+                _audit("footage_read", "denied", detail="RBAC blocked direct footage filename")
+                return jsonify({"error": "Forbidden"}), 403
         return _send_video_file(full_path)
 
     @flask_app.route("/api/footage/<int:footage_id>", methods=["DELETE"])
     def delete_footage(footage_id: int):
+        denied = _require_roles("admin")
+        if denied:
+            return denied
         footage = db.get_footage_by_id(footage_id)
         if not footage:
             return jsonify({"error": "Not found"}), 404
@@ -1285,6 +1483,9 @@ def create_app(
     # ── FACE REGISTRY (GOVERNED & FAIL-CLOSED) ───────────────
     @flask_app.route("/api/faces", methods=["GET"])
     def list_faces():
+        denied = _require_roles("admin", "operator")
+        if denied:
+            return denied
         limit = _limit_arg("limit", 200)
         faces = db.get_known_faces(limit=limit)
         sanitized = [
@@ -1307,6 +1508,9 @@ def create_app(
     @flask_app.route("/api/faces/register", methods=["POST"])
     def register_face():
         """Register a face only when biometrics governance is explicitly enabled."""
+        denied = _require_roles("admin")
+        if denied:
+            return denied
         if not config.BIOMETRICS_ENABLED:
             _audit("face_register", "denied", detail="Biometrics disabled by policy")
             return (
@@ -1399,6 +1603,9 @@ def create_app(
 
     @flask_app.route("/api/faces/<int:face_id>/access-level", methods=["PATCH", "POST"])
     def update_face_access_level(face_id: int):
+        denied = _require_roles("admin")
+        if denied:
+            return denied
         face = db.get_face_by_id(face_id)
         if not face:
             return jsonify({"error": "Not found"}), 404
@@ -1432,6 +1639,9 @@ def create_app(
 
     @flask_app.route("/api/faces/<int:face_id>", methods=["DELETE"])
     def delete_face(face_id: int):
+        denied = _require_roles("admin")
+        if denied:
+            return denied
         face = db.get_face_by_id(face_id)
         if not face:
             return jsonify({"error": "Not found"}), 404
@@ -1465,6 +1675,22 @@ def create_app(
                 "image_deleted": image_deleted,
             }
         )
+
+    register_phase4_routes(
+        flask_app,
+        camera_manager=camera_manager,
+        audit_fn=_audit,
+        require_roles_fn=_require_roles,
+        current_actor_fn=_current_actor,
+        current_role_fn=_current_role,
+        current_user_id_fn=_current_user_id,
+        allowed_cameras_scope_fn=_allowed_cameras_scope,
+        can_access_camera_fn=_can_access_camera,
+        session_still_valid_fn=_session_still_valid,
+        stream_semaphore=_stream_semaphore,
+        make_stream_guard_fn=_make_stream_guard,
+        send_video_file_fn=_send_video_file,
+    )
 
     return flask_app
 

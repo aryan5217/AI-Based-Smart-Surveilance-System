@@ -1,17 +1,37 @@
 import type {
   AccessLevel,
+  AlertHistoryItem,
+  AlertHistoryResponse,
+  AlertItem,
   AlertsResponse,
+  AlertStatus,
   AnalyticsResponse,
   AuditLogsResponse,
   AuthStatusResponse,
+  CameraItem,
+  CameraSettings,
   CamerasResponse,
+  CameraTestResult,
   ClientConfig,
+  DemoAlert,
+  DemoOverviewResponse,
   FacesResponse,
   FootageResponse,
   LoginResponse,
+  NotificationChannel,
+  NotificationLogsResponse,
+  NotificationSettings,
+  NotificationSettingsResponse,
+  NotificationTestResult,
   RetentionSweepResponse,
   StatsResponse,
   SystemHealth,
+  UserAccount,
+  UserRole,
+  UsersResponse,
+  ZoneItem,
+  ZonesResponse,
+  ZoneType,
 } from '../types/api';
 
 export class ApiError extends Error {
@@ -40,7 +60,7 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 }
 
 interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   formData?: FormData;
   signal?: AbortSignal;
@@ -140,6 +160,45 @@ export const api = {
 
   getCameras: (signal?: AbortSignal) => requestJson<CamerasResponse>('/api/cameras', { signal }),
 
+  createCamera: (payload: {
+    name: string;
+    source: string | number;
+    type: 'webcam' | 'rtsp';
+    enabled?: boolean;
+    settings?: Partial<CameraSettings>;
+  }) =>
+    requestJson<{ status: string; camera: CameraItem }>('/api/cameras', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  updateCamera: (
+    cameraName: string,
+    payload: {
+      name?: string;
+      source?: string | number;
+      type?: 'webcam' | 'rtsp';
+      enabled?: boolean;
+      settings?: Partial<CameraSettings>;
+    },
+  ) =>
+    requestJson<{ status: string; camera: CameraItem }>(
+      `/api/cameras/${encodeURIComponent(cameraName)}`,
+      { method: 'PATCH', body: payload },
+    ),
+
+  deleteCamera: (cameraName: string) =>
+    requestJson<{ status: string; camera_name: string }>(
+      `/api/cameras/${encodeURIComponent(cameraName)}`,
+      { method: 'DELETE' },
+    ),
+
+  testCameraConnection: (source: string | number, type: 'webcam' | 'rtsp') =>
+    requestJson<CameraTestResult>('/api/cameras/test', {
+      method: 'POST',
+      body: { source, type },
+    }),
+
   setCameraEnabled: (cameraName: string, enabled: boolean) =>
     requestJson<{ status: string; camera_name: string; enabled: boolean }>(
       `/api/cameras/${encodeURIComponent(cameraName)}/state`,
@@ -149,11 +208,46 @@ export const api = {
       },
     ),
 
+  getZones: (camera?: string, signal?: AbortSignal) =>
+    requestJson<ZonesResponse>(`/api/zones${buildQuery({ camera })}`, { signal }),
+
+  createZone: (payload: {
+    camera_name: string;
+    name: string;
+    zone_type: ZoneType;
+    points: [number, number][];
+    enabled?: boolean;
+  }) =>
+    requestJson<{ status: string; zone: ZoneItem }>('/api/zones', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  updateZone: (
+    zoneId: number,
+    payload: {
+      name?: string;
+      zone_type?: ZoneType;
+      points?: [number, number][];
+      enabled?: boolean;
+    },
+  ) =>
+    requestJson<{ status: string; zone: ZoneItem }>(`/api/zones/${zoneId}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  deleteZone: (zoneId: number) =>
+    requestJson<{ status: string; id: number }>(`/api/zones/${zoneId}`, {
+      method: 'DELETE',
+    }),
+
   getAlerts: (
     params: {
       limit?: number;
       offset?: number;
       severity?: string;
+      status?: string;
       unacknowledged?: boolean;
       search?: string;
       camera?: string;
@@ -167,6 +261,27 @@ export const api = {
   acknowledgeAlert: (alertId: number) =>
     requestJson<{ status: string; id: number }>(`/api/alerts/acknowledge/${alertId}`, {
       method: 'POST',
+    }),
+
+  updateAlertStatus: (alertId: number, status: AlertStatus, note?: string) =>
+    requestJson<{ status: string; alert: AlertItem }>(`/api/alerts/${alertId}/status`, {
+      method: 'PATCH',
+      body: { status, note },
+    }),
+
+  addAlertNote: (alertId: number, note: string) =>
+    requestJson<{ status: string; entry: AlertHistoryItem }>(`/api/alerts/${alertId}/notes`, {
+      method: 'POST',
+      body: { note },
+    }),
+
+  getAlertHistory: (alertId: number, signal?: AbortSignal) =>
+    requestJson<AlertHistoryResponse>(`/api/alerts/${alertId}/history`, { signal }),
+
+  bulkAcknowledgeAlerts: (ids: number[], note?: string) =>
+    requestJson<{ status: string; updated: number }>('/api/alerts/bulk-acknowledge', {
+      method: 'POST',
+      body: { ids, note },
     }),
 
   clearAlerts: () =>
@@ -200,6 +315,79 @@ export const api = {
 
   getAnalytics: (days = 14, signal?: AbortSignal) =>
     requestJson<AnalyticsResponse>(`/api/analytics${buildQuery({ days })}`, { signal }),
+
+  getUsers: (signal?: AbortSignal) => requestJson<UsersResponse>('/api/users', { signal }),
+
+  createUser: (payload: {
+    username: string;
+    password: string;
+    role: UserRole;
+    is_active?: boolean;
+    allowed_cameras?: string[];
+  }) =>
+    requestJson<{ status: string; user: UserAccount }>('/api/users', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  updateUser: (
+    userId: number,
+    payload: {
+      role?: UserRole;
+      is_active?: boolean;
+      allowed_cameras?: string[];
+      password?: string;
+    },
+  ) =>
+    requestJson<{ status: string; user: UserAccount; sessions_revoked: boolean }>(
+      `/api/users/${userId}`,
+      { method: 'PATCH', body: payload },
+    ),
+
+  deleteUser: (userId: number) =>
+    requestJson<{ status: string; id: number }>(`/api/users/${userId}`, {
+      method: 'DELETE',
+    }),
+
+  getNotificationSettings: (signal?: AbortSignal) =>
+    requestJson<NotificationSettingsResponse>('/api/notifications/settings', { signal }),
+
+  updateNotificationSettings: (payload: Partial<NotificationSettings>) =>
+    requestJson<{ status: string; settings: NotificationSettings }>(
+      '/api/notifications/settings',
+      { method: 'PATCH', body: payload },
+    ),
+
+  sendTestNotification: (channel: NotificationChannel) =>
+    requestJson<NotificationTestResult>('/api/notifications/test', {
+      method: 'POST',
+      body: { channel },
+    }),
+
+  getNotificationLogs: (limit = 50, signal?: AbortSignal) =>
+    requestJson<NotificationLogsResponse>(`/api/notifications/logs${buildQuery({ limit })}`, {
+      signal,
+    }),
+
+  getDemoOverview: (role: UserRole = 'admin', signal?: AbortSignal) =>
+    requestJson<DemoOverviewResponse>(`/api/demo/overview${buildQuery({ role })}`, { signal }),
+
+  resetDemo: () =>
+    requestJson<DemoOverviewResponse>('/api/demo/reset', {
+      method: 'POST',
+    }),
+
+  simulateDemoEvent: (payload?: { camera_name?: string; label?: string; severity?: string }) =>
+    requestJson<{ status: string; alert: DemoAlert; simulated: boolean }>(
+      '/api/demo/simulate-event',
+      { method: 'POST', body: payload ?? {} },
+    ),
+
+  updateDemoAlertStatus: (alertId: number, status: AlertStatus, note?: string) =>
+    requestJson<{ status: string; alert: DemoAlert; simulated: boolean }>(
+      `/api/demo/alerts/${alertId}/status`,
+      { method: 'PATCH', body: { status, note } },
+    ),
 
   getFaces: (limit = 200, signal?: AbortSignal) =>
     requestJson<FacesResponse>(`/api/faces${buildQuery({ limit })}`, { signal }),
@@ -238,6 +426,17 @@ export function cameraStreamUrl(cameraName: string, cacheKey?: number): string {
 
 export function alertSnapshotUrl(alertId: number): string {
   return `/api/alerts/${alertId}/snapshot`;
+}
+
+export function alertsExportUrl(params: {
+  severity?: string;
+  status?: string;
+  unacknowledged?: boolean;
+  camera?: string;
+  type?: string;
+  search?: string;
+}): string {
+  return `/api/alerts/export${buildQuery(params)}`;
 }
 
 export function footageVideoUrl(footageId: number): string {

@@ -136,21 +136,26 @@ WEAPONS_MODEL_SHA256 = _env("WEAPONS_MODEL_SHA256", "")
 
 
 def redact_camera_source(source: object) -> str:
-    """Strip embedded user:pass@ credentials from RTSP/HTTP camera URLs."""
+    """Strip embedded user:pass@ and query-string secrets from RTSP/HTTP URLs."""
     raw = str(source if source is not None else "").strip()
     if "://" not in raw:
         return raw
     try:
-        parsed = urllib.parse.urlparse(raw)
-        if parsed.username is None and parsed.password is None:
-            return raw
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        netloc = f"{host}:{parsed.port}" if parsed.port else host
-        return urllib.parse.urlunparse(
-            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
-        )
+        scheme_sep = raw.index("://")
+        scheme = raw[:scheme_sep].lower()
+        rest = raw[scheme_sep + 3 :]
+        slash_idx = rest.find("/")
+        authority = rest if slash_idx == -1 else rest[:slash_idx]
+        path_and_more = "" if slash_idx == -1 else rest[slash_idx:]
+        # Safely strip any credentials before the last '@' inside authority,
+        # even when passwords contain literal '?' or '#' characters.
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        # Strip query/fragment/params from display string so token/password params never leak
+        clean_path = path_and_more.split("?", 1)[0].split("#", 1)[0].split(";", 1)[0]
+        if not authority:
+            return "[redacted-url]"
+        return f"{scheme}://{authority}{clean_path}"
     except ValueError:
         return "[redacted-url]"
 
