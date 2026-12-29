@@ -409,9 +409,14 @@ def _load_or_create_local_secret(data_dir: str) -> str:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(generated)
             try:
-                os.chmod(secret_file, 0o600)
-            except OSError:
-                pass
+                from sentinel.crypto import restrict_file_permissions
+
+                restrict_file_permissions(secret_file)
+            except Exception:
+                try:
+                    os.chmod(secret_file, 0o600)
+                except OSError:
+                    pass
             return generated
         except FileExistsError:
             with open(secret_file, "r", encoding="utf-8") as fh:

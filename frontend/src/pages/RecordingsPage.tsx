@@ -19,6 +19,7 @@ export function RecordingsPage() {
   const trigger = searchParams.get('trigger') ?? '';
   const offset = Math.max(0, Number.parseInt(searchParams.get('offset') ?? '0', 10) || 0);
 
+  const [searchDraft, setSearchDraft] = useState(search);
   const [clips, setClips] = useState<FootageItem[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -77,6 +78,25 @@ export function RecordingsPage() {
     },
     [offset, camera, trigger, search],
   );
+
+  useEffect(() => {
+    setSearchDraft(search);
+  }, [search]);
+
+  useEffect(() => {
+    if (searchDraft === search) return;
+    const timer = window.setTimeout(() => {
+      const next = new URLSearchParams(searchParams);
+      if (!searchDraft) {
+        next.delete('search');
+      } else {
+        next.set('search', searchDraft);
+      }
+      next.delete('offset');
+      setSearchParams(next, { replace: true });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchDraft, search, searchParams, setSearchParams]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -210,8 +230,8 @@ export function RecordingsPage() {
               type="search"
               className="input"
               placeholder="Camera or trigger"
-              value={search}
-              onChange={(e) => updateParam('search', e.target.value)}
+              value={searchDraft}
+              onChange={(e) => setSearchDraft(e.target.value)}
             />
           </div>
 

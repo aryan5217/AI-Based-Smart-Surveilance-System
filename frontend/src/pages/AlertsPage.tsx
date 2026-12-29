@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   Check,
   CheckCheck,
   Download,
   Eye,
-  Film,
-  MessageSquarePlus,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import { alertSnapshotUrl, alertsExportUrl, api, footageVideoUrl } from '../api/client';
+import { alertsExportUrl, api } from '../api/client';
+import { AlertInspectModal } from '../components/AlertInspectModal';
 import { Modal } from '../components/Modal';
 import { StatusChip, severityLabel, severityTone } from '../components/StatusChip';
 import { useAuth } from '../context/AuthContext';
@@ -52,6 +51,7 @@ export function AlertsPage() {
   const unackedOnly = searchParams.get('unacknowledged') === 'true';
   const offset = Math.max(0, Number.parseInt(searchParams.get('offset') ?? '0', 10) || 0);
 
+  const [searchDraft, setSearchDraft] = useState(search);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -86,6 +86,25 @@ export function AlertsPage() {
     }
     setSearchParams(next, { replace: true });
   };
+
+  useEffect(() => {
+    setSearchDraft(search);
+  }, [search]);
+
+  useEffect(() => {
+    if (searchDraft === search) return;
+    const timer = window.setTimeout(() => {
+      const next = new URLSearchParams(searchParams);
+      if (!searchDraft) {
+        next.delete('search');
+      } else {
+        next.set('search', searchDraft);
+      }
+      next.delete('offset');
+      setSearchParams(next, { replace: true });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchDraft, search, searchParams, setSearchParams]);
 
   const loadAlerts = useCallback(
     async (signal?: AbortSignal) => {
@@ -360,8 +379,8 @@ export function AlertsPage() {
               type="search"
               className="input"
               placeholder="Label, camera, or person"
-              value={search}
-              onChange={(e) => updateParam('search', e.target.value)}
+              value={searchDraft}
+              onChange={(e) => setSearchDraft(e.target.value)}
             />
           </div>
 
@@ -607,195 +626,25 @@ export function AlertsPage() {
         </div>
       </section>
 
-      <Modal
-        isOpen={Boolean(selectedAlert)}
-        title={selectedAlert ? `Incident #${selectedAlert.id}: ${selectedAlert.label}` : 'Incident detail'}
-        size="md"
+      <AlertInspectModal
+        alert={selectedAlert}
+        canOperate={canOperate}
+        ackBusyId={ackBusyId}
+        modalError={modalError}
+        history={history}
+        historyError={historyError}
+        noteInput={noteInput}
+        noteBusy={noteBusy}
+        snapshotFailed={snapshotFailed}
+        onSnapshotError={() => setSnapshotFailed(true)}
+        onNoteInputChange={setNoteInput}
+        onAddNote={(e) => void handleAddNote(e)}
+        onStatusChange={(id, nextStatus) => void handleStatusChange(id, nextStatus)}
         onClose={() => {
           activeAlertIdRef.current = null;
           setSelectedAlert(null);
         }}
-        footer={
-          selectedAlert ? (
-            <>
-              {canOperate && resolvedStatus(selectedAlert) !== 'acknowledged' ? (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={ackBusyId === selectedAlert.id}
-                  onClick={() => void handleStatusChange(selectedAlert.id, 'acknowledged')}
-                >
-                  Mark acknowledged
-                </button>
-              ) : null}
-              {canOperate && resolvedStatus(selectedAlert) !== 'resolved' ? (
-                <button
-                  type="button"
-                  className="btn btn--primary"
-                  disabled={ackBusyId === selectedAlert.id}
-                  onClick={() => void handleStatusChange(selectedAlert.id, 'resolved')}
-                >
-                  <Check size={15} strokeWidth={1.6} aria-hidden="true" />
-                  Mark resolved
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  activeAlertIdRef.current = null;
-                  setSelectedAlert(null);
-                }}
-              >
-                Close
-              </button>
-            </>
-          ) : null
-        }
-      >
-        {selectedAlert ? (
-          <div className="meter-list">
-            {modalError ? (
-              <div className="notice-banner notice-banner--danger" role="alert">
-                <span>{modalError}</span>
-              </div>
-            ) : null}
-            <dl className="kv-list">
-              <div className="kv-item">
-                <dt>Camera</dt>
-                <dd>{selectedAlert.camera_name}</dd>
-              </div>
-              <div className="kv-item">
-                <dt>Timestamp</dt>
-                <dd className="mono">{selectedAlert.timestamp}</dd>
-              </div>
-              <div className="kv-item">
-                <dt>Origin</dt>
-                <dd>
-                  {selectedAlert.source_kind === 'human_reviewed' || selectedAlert.reviewed_by
-                    ? `Human reviewed (${selectedAlert.reviewed_by || 'operator'})`
-                    : 'AI detection (unreviewed)'}
-                </dd>
-              </div>
-              <div className="kv-item">
-                <dt>Status &amp; Severity</dt>
-                <dd className="toolbar-inline">
-                  <StatusChip
-                    tone={statusChipTone(resolvedStatus(selectedAlert))}
-                    label={statusChipLabel(resolvedStatus(selectedAlert))}
-                  />
-                  <StatusChip
-                    tone={severityTone(selectedAlert.severity)}
-                    label={severityLabel(selectedAlert.severity)}
-                  />
-                </dd>
-              </div>
-            </dl>
-
-            {selectedAlert.snapshot_path && !snapshotFailed ? (
-              <div className="media-frame">
-                <img
-                  src={alertSnapshotUrl(selectedAlert.id)}
-                  alt={`Captured frame for alert ${selectedAlert.id}`}
-                  onError={() => setSnapshotFailed(true)}
-                />
-              </div>
-            ) : (
-              <div className="notice-banner">
-                <span>
-                  {selectedAlert.snapshot_path
-                    ? 'Snapshot file is no longer available on disk (may have been pruned by retention).'
-                    : 'No snapshot was captured for this alert.'}
-                </span>
-              </div>
-            )}
-
-            {selectedAlert.footage_id ? (
-              <div className="field">
-                <span className="field__label">Linked recording</span>
-                <div className="media-frame">
-                  <video
-                    controls
-                    muted
-                    preload="metadata"
-                    poster={
-                      selectedAlert.snapshot_path && !snapshotFailed
-                        ? alertSnapshotUrl(selectedAlert.id)
-                        : undefined
-                    }
-                    src={footageVideoUrl(selectedAlert.footage_id)}
-                  />
-                </div>
-              </div>
-            ) : selectedAlert.footage_path ? (
-              <div className="notice-banner">
-                <span>Recording file: {selectedAlert.footage_path}</span>
-                <Link
-                  to={`/recordings?camera=${encodeURIComponent(selectedAlert.camera_name)}`}
-                  className="btn btn--sm"
-                  onClick={() => setSelectedAlert(null)}
-                >
-                  <Film size={14} strokeWidth={1.6} aria-hidden="true" />
-                  Open library
-                </Link>
-              </div>
-            ) : null}
-
-            {canOperate ? (
-              <form className="meter-list" onSubmit={(e) => void handleAddNote(e)}>
-                <div className="field">
-                  <label htmlFor="incident-note-input" className="field__label">
-                    Add operator note
-                  </label>
-                  <div className="toolbar-inline">
-                    <input
-                      id="incident-note-input"
-                      type="text"
-                      className="input"
-                      maxLength={500}
-                      placeholder="Record triage findings or resolution summary"
-                      value={noteInput}
-                      onChange={(e) => setNoteInput(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      className="btn btn--primary"
-                      disabled={noteBusy || !noteInput.trim()}
-                    >
-                      <MessageSquarePlus size={15} strokeWidth={1.6} aria-hidden="true" />
-                      Save note
-                    </button>
-                  </div>
-                </div>
-              </form>
-            ) : null}
-
-            <div className="field">
-              <span className="field__label">Resolution history</span>
-              {historyError ? (
-                <p className="panel__meta" role="alert">{historyError}</p>
-              ) : history.length === 0 ? (
-                <p className="panel__meta">No operator triage actions recorded yet.</p>
-              ) : (
-                <div className="history-list" role="region" aria-label="Incident resolution history">
-                  {history.map((item) => (
-                    <div key={item.id} className="history-item">
-                      <div className="history-item__meta">
-                        <span className="history-item__actor mono">
-                          <span>{item.actor}</span>
-                          <span>{item.action}</span>
-                        </span>
-                        <span className="mono">{item.timestamp}</span>
-                      </div>
-                      {item.note ? <span>{item.note}</span> : null}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : null}
-      </Modal>
+      />
 
       <Modal
         isOpen={clearModalOpen}

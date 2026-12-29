@@ -487,7 +487,7 @@ describe('Sentinel AI Console', () => {
     expect(loginAxe.violations).toEqual([]);
 
     // 429 rate-limit error feedback
-    const idInput = screen.getByLabelText('Admin ID');
+    const idInput = screen.getByLabelText('Username');
     const pwInput = screen.getByLabelText('Password');
     await user.type(idInput, 'Admin');
     await user.type(pwInput, 'rate-limit');

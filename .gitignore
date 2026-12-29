@@ -46,3 +46,4 @@ assets/alarm.wav
 !static/**/*.jpg
 !static/**/*.jpeg
 !static/**/*.png
+!docs/screenshots/*.png

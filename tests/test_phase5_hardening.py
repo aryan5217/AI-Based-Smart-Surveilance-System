@@ -364,3 +364,61 @@ def test_notifier_alarm_thread_decoupled_and_storage_cache_invalidation(
     storage.invalidate_storage_cache()
     u3 = storage.get_storage_usage()
     assert u3["footage_files"] == u1["footage_files"]
+
+
+@pytest.mark.security
+@pytest.mark.unit
+def test_crypto_key_file_persistence_ntfs_acl_and_config_validation(
+    reloaded_modules, monkeypatch, tmp_path
+):
+    cfg = reloaded_modules["config"]
+    db = reloaded_modules["db"]
+    from sentinel import crypto
+
+    # Pass-throughs for empty / webcam non-network sources
+    assert crypto.encrypt_camera_source("", "webcam") == ""
+    assert crypto.encrypt_camera_source("0", "webcam") == "0"
+    assert crypto.decrypt_camera_source("", "rtsp") == ""
+    assert crypto.decrypt_camera_source("0", "webcam") == "0"
+
+    # Exclusive key creation returns existing key on concurrent FileExistsError race
+    race_file = str(tmp_path / "race.key")
+    k1 = crypto.generate_encryption_key()
+    k2 = crypto.generate_encryption_key()
+    assert crypto._create_key_file_exclusive(race_file, k1) == k1
+    assert crypto._create_key_file_exclusive(race_file, k2) == k1
+
+    # Rotate with persist_key_file=True updates CREDENTIALS_KEY_FILE atomically
+    db.upsert_camera_config(
+        name="CAM-ROT-FILE",
+        source="rtsp://rot:Pass123@192.168.44.10:554/stream",
+        camera_type="rtsp",
+        enabled=False,
+    )
+    monkeypatch.setattr(cfg, "CREDENTIALS_ENCRYPTION_KEY", "")
+    new_key = crypto.generate_encryption_key()
+    rotated = crypto.rotate_camera_credentials(db.db_connection, new_key, persist_key_file=True)
+    assert rotated >= 1
+    with open(cfg.CREDENTIALS_KEY_FILE, "r", encoding="utf-8") as fh:
+        assert fh.read().strip() == new_key
+    assert db.get_camera_runtime_source("CAM-ROT-FILE") == (
+        "rtsp://rot:Pass123@192.168.44.10:554/stream",
+        "rtsp",
+    )
+
+    # validate_security_config converts malformed Fernet keys to ValueError
+    monkeypatch.setattr(cfg, "CREDENTIALS_ENCRYPTION_KEY", "not-a-valid-fernet-key")
+    with pytest.raises(ValueError):
+        cfg.validate_security_config()
+    monkeypatch.setattr(cfg, "CREDENTIALS_ENCRYPTION_KEY", "")
+
+    # delete_footage_batch removes multiple IDs cleanly in one query
+    f1 = db.index_footage(
+        "CAM-01", "b1.mp4", "auto", "2026-01-01 00:00:00", "2026-01-01 00:00:05", 1
+    )
+    f2 = db.index_footage(
+        "CAM-01", "b2.mp4", "auto", "2026-01-01 00:00:05", "2026-01-01 00:00:10", 1
+    )
+    assert db.delete_footage_batch([]) == 0
+    assert db.delete_footage_batch([f1, f2]) == 2
+

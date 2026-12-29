@@ -81,14 +81,14 @@ export function LoginPage() {
         <form className="login-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="field">
             <label htmlFor="admin-id" className="field__label">
-              Admin ID
+              Username
             </label>
             <input
               id="admin-id"
               name="admin_id"
               type="text"
               className="input"
-              placeholder="Admin"
+              placeholder="Username (e.g. Admin)"
               autoComplete="username"
               required
               value={adminId}

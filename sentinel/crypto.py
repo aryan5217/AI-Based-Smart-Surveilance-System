@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import subprocess  # nosec B404
 import threading
 import uuid
 from typing import Any
@@ -79,6 +80,42 @@ def _read_key_file(key_path: str) -> str | None:
         ) from exc
 
 
+def restrict_file_permissions(file_path: str) -> bool:
+    """Apply restrictive owner-only permissions (POSIX chmod 0600 + Windows NTFS icacls)."""
+    try:
+        os.chmod(file_path, 0o600)
+    except OSError:
+        pass
+    if os.name != "nt":
+        return True
+    username = (os.environ.get("USERNAME") or "").strip()
+    if not username:
+        return False
+    icacls_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe"
+    )
+    if not os.path.isfile(icacls_exe):
+        return False
+    try:
+        proc = subprocess.run(  # noqa: S603  # nosec B603
+            [icacls_exe, file_path, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True
+        logger.warning(
+            "Unable to restrict Windows NTFS ACL on %s (rc=%s); apply manual icacls hardening.",
+            os.path.basename(file_path),
+            proc.returncode,
+        )
+    except Exception as exc:
+        logger.debug("Windows NTFS ACL helper skipped for %s: %s", os.path.basename(file_path), exc)
+    return False
+
+
 def _create_key_file_exclusive(key_path: str, key_str: str) -> str:
     """Atomically create key_path if absent; return existing content on concurrent race."""
     parent = os.path.dirname(os.path.abspath(key_path))
@@ -101,10 +138,7 @@ def _create_key_file_exclusive(key_path: str, key_str: str) -> str:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(key_str)
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
+        restrict_file_permissions(key_path)
         return key_str
     except OSError as exc:
         try:
@@ -128,10 +162,7 @@ def _replace_key_file_atomic(key_path: str, key_str: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(key_str)
         os.replace(tmp_path, key_path)
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
+        restrict_file_permissions(key_path)
     except OSError as exc:
         try:
             if os.path.exists(tmp_path):
