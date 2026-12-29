@@ -5,10 +5,12 @@ import { api } from '../api/client';
 import { CameraFeedTile } from '../components/CameraFeedTile';
 import { MeterBar } from '../components/MeterBar';
 import { StatusChip, severityLabel, severityTone } from '../components/StatusChip';
+import { useAuth } from '../context/AuthContext';
 import { useEvents } from '../context/EventsContext';
 import type { AlertItem, CameraItem, StatsResponse, SystemHealth } from '../types/api';
 
 export function DashboardPage() {
+  const { canOperate } = useAuth();
   const {
     cameraOverrides,
     lastAlertEvent,
@@ -211,14 +213,14 @@ export function DashboardPage() {
           <CameraFeedTile
             camera={primaryCamera}
             busy={togglingCam === primaryCamera.name}
-            onToggleEnabled={(cam) => void handleToggleCamera(cam)}
+            onToggleEnabled={canOperate ? (cam) => void handleToggleCamera(cam) : undefined}
           />
         ) : (
           <section className="panel panel--padded">
             <div className="state-box">
               <p className="state-box__title">No cameras configured</p>
               <p className="state-box__desc">
-                Configure at least one camera source in environment settings and restart Sentinel AI.
+                Add a USB webcam or RTSP source under Camera management, or preview synthetic feeds in Demo mode.
               </p>
             </div>
           </section>
@@ -327,7 +329,7 @@ export function DashboardPage() {
                         <div className="table-actions">
                           {isAcked ? (
                             <span className="panel__meta">Acknowledged</span>
-                          ) : (
+                          ) : canOperate ? (
                             <button
                               type="button"
                               className="btn btn--sm"
@@ -338,6 +340,8 @@ export function DashboardPage() {
                               <Check size={14} strokeWidth={1.6} aria-hidden="true" />
                               Acknowledge
                             </button>
+                          ) : (
+                            <span className="panel__meta">Open</span>
                           )}
                         </div>
                       </td>

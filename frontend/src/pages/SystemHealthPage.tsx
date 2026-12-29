@@ -63,10 +63,23 @@ export function SystemHealthPage() {
         </div>
       ) : null}
 
-      {loading || !health ? (
-        <div className="panel skeleton-stack">
+      {loading ? (
+        <div className="panel skeleton-stack" role="status" aria-busy="true">
+          <span className="visually-hidden">Loading system health telemetry</span>
           <div className="skeleton skeleton--tall" />
         </div>
+      ) : !health ? (
+        <section className="panel">
+          <div className="state-box">
+            <p className="state-box__title">System telemetry unavailable</p>
+            <p className="state-box__desc">
+              Unable to fetch host and engine health diagnostics from the backend.
+            </p>
+            <button type="button" className="btn btn--sm" onClick={() => void loadHealth()}>
+              Retry
+            </button>
+          </div>
+        </section>
       ) : (
         <>
           <section className="kpi-grid" aria-label="Engine and host summary">

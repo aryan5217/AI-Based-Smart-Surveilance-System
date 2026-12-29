@@ -185,13 +185,15 @@ class VideoRecorder:
         self.last_footage_id: int | None = None
         self.last_filename: str | None = None
         self._stopped: bool = False
+        self._privacy_version: int = 0
 
         prebuf_len = (
             max(1, int(self._default_fps * getattr(config, "RECORD_SECONDS_BEFORE", 0)))
             if (not self.continuous and self.record_on_detection)
             else 1
         )
-        self.prebuffer: deque[Any] = deque(maxlen=prebuf_len)
+        # Store JPEG-compressed bytes (~60-120 KB/frame vs ~2.6 MB raw BGR) to cut RAM ~25x
+        self.prebuffer: deque[bytes] = deque(maxlen=prebuf_len)
         self._lock = threading.Lock()
 
     def _effective_fps(self) -> float:
@@ -226,6 +228,16 @@ class VideoRecorder:
         with self._lock:
             self.prebuffer.clear()
 
+    def reset_for_privacy(self, new_version: int) -> None:
+        """Atomically advance privacy version, clear prebuffer, and close any active clip."""
+        with self._lock:
+            if new_version > self._privacy_version:
+                self._privacy_version = new_version
+            self.prebuffer.clear()
+            detached = self._detach_writer_locked()
+        if detached is not None:
+            self._finalize_writer(detached)
+
     def _open_writer_locked(self, frame: Any, tag: str, include_prebuffer: bool = True) -> Any:
         global _cached_codec, _probe_failed_at
         h, w = frame.shape[:2]
@@ -241,6 +253,10 @@ class VideoRecorder:
         fps = self._effective_fps()
 
         cached = probe_recording_codec()
+        if cached is None:
+            with _cached_codec_lock:
+                if _probe_failed_at > 0 and (time.monotonic() - _probe_failed_at) < 30.0:
+                    return None
         candidates: list[tuple[str, str, int]] = []
         if cached is not None:
             candidates.append(cached)
@@ -276,10 +292,19 @@ class VideoRecorder:
                     self.frames_written = 0
                     if include_prebuffer:
                         for buffered in self.prebuffer:
+                            if isinstance(buffered, (bytes, bytearray)):
+                                decoded = cv2.imdecode(
+                                    np.frombuffer(buffered, dtype=np.uint8), cv2.IMREAD_COLOR
+                                )
+                                if decoded is None:
+                                    continue
+                                buf_frame = decoded
+                            else:
+                                buf_frame = buffered
                             resized = (
-                                cv2.resize(buffered, (w, h))
-                                if (buffered.shape[1], buffered.shape[0]) != (w, h)
-                                else buffered
+                                cv2.resize(buf_frame, (w, h))
+                                if (buf_frame.shape[1], buf_frame.shape[0]) != (w, h)
+                                else buf_frame
                             )
                             writer.write(resized)
                             self.frames_written += 1
@@ -349,9 +374,19 @@ class VideoRecorder:
 
         writer.release()
         try:
-            size_kb = int(os.path.getsize(path) / 1024) if path else 0
+            raw_size = os.path.getsize(path) if path and os.path.exists(path) else 0
+            size_kb = int(raw_size / 1024)
         except OSError:
+            raw_size = 0
             size_kb = 0
+
+        if raw_size == 0 or frames_written == 0:
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            return None
 
         indexed_id: int | None = None
         try:
@@ -404,21 +439,25 @@ class VideoRecorder:
         self.segment_end_at = now + self.segment_seconds if self.continuous else 0.0
         return True
 
-    def ensure_continuous(self, frame: Any) -> None:
+    def ensure_continuous(self, frame: Any, *, privacy_version: int | None = None) -> None:
         if not self.continuous:
             return
         with self._lock:
             if self._stopped or self._writer is not None:
                 return
+            if privacy_version is not None and privacy_version < self._privacy_version:
+                return
             self._start_writer_locked(
                 frame, "continuous", self.segment_seconds, include_prebuffer=False
             )
 
-    def start(self, frame: Any, tag: str) -> None:
+    def start(self, frame: Any, tag: str, *, privacy_version: int | None = None) -> None:
         if not (self.continuous or self.record_on_detection):
             return
         with self._lock:
             if self._stopped:
+                return
+            if privacy_version is not None and privacy_version < self._privacy_version:
                 return
             if self._writer is not None:
                 if tag and tag != "continuous" and self.trigger in ("auto", "continuous"):
@@ -433,12 +472,14 @@ class VideoRecorder:
                 include_prebuffer=True,
             )
 
-    def write(self, frame: Any) -> None:
+    def write(self, frame: Any, *, privacy_version: int | None = None) -> None:
         now = time.monotonic()
         detached: dict[str, Any] | None = None
         should_rotate = False
         with self._lock:
             if self._stopped:
+                return
+            if privacy_version is not None and privacy_version < self._privacy_version:
                 return
             self._frame_times.append(now)
             if self.frame_size is not None:
@@ -453,7 +494,11 @@ class VideoRecorder:
                 rec_frame = frame[: h - h % 2, : w - w % 2]
 
             if not self.continuous and self.record_on_detection:
-                self.prebuffer.append(rec_frame.copy())
+                ok_enc, enc_buf = cv2.imencode(
+                    ".jpg", rec_frame, [cv2.IMWRITE_JPEG_QUALITY, 80]
+                )
+                if ok_enc:
+                    self.prebuffer.append(enc_buf.tobytes())
 
             if self._writer is None:
                 return
@@ -474,7 +519,14 @@ class VideoRecorder:
             self._finalize_writer(detached)
             if should_rotate:
                 with self._lock:
-                    if not self._stopped and self._writer is None:
+                    if (
+                        not self._stopped
+                        and self._writer is None
+                        and (
+                            privacy_version is None
+                            or privacy_version >= self._privacy_version
+                        )
+                    ):
                         self._start_writer_locked(
                             frame, "continuous", self.segment_seconds, include_prebuffer=False
                         )

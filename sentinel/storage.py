@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import threading
+import time
 from typing import Any, Callable, Iterable
 
 import config
@@ -17,6 +18,18 @@ logger = logging.getLogger("sentinel.storage")
 _VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".webm")
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png")
 _retention_lock = threading.Lock()
+_usage_cache_lock = threading.Lock()
+_usage_cache_key: tuple[str, str, str, float, int] | None = None
+_usage_cache_ts: float = 0.0
+_usage_cache_val: dict[str, Any] | None = None
+_USAGE_CACHE_TTL_SEC = 10.0
+
+
+def invalidate_storage_cache() -> None:
+    global _usage_cache_val, _usage_cache_ts
+    with _usage_cache_lock:
+        _usage_cache_val = None
+        _usage_cache_ts = 0.0
 
 
 def _dir_size_and_count(directory: str, exts: tuple[str, ...]) -> tuple[int, int]:
@@ -41,15 +54,33 @@ def _dir_size_and_count(directory: str, exts: tuple[str, ...]) -> tuple[int, int
     return total_bytes, file_count
 
 
-def get_storage_usage() -> dict[str, Any]:
-    """Return disk partition stats plus footage and snapshot quota usage."""
+def get_storage_usage(*, force_refresh: bool = False) -> dict[str, Any]:
+    """Return disk partition stats plus footage and snapshot quota usage (TTL-cached)."""
+    global _usage_cache_key, _usage_cache_ts, _usage_cache_val
+    cache_key = (
+        os.path.abspath(config.DATA_DIR),
+        os.path.abspath(config.FOOTAGE_DIR),
+        os.path.abspath(config.SNAPSHOTS_DIR),
+        float(config.MAX_FOOTAGE_DISK_GB),
+        int(config.FOOTAGE_RETENTION_DAYS),
+    )
+    now = time.monotonic()
+    if not force_refresh:
+        with _usage_cache_lock:
+            if (
+                _usage_cache_val is not None
+                and _usage_cache_key == cache_key
+                and (now - _usage_cache_ts) < _USAGE_CACHE_TTL_SEC
+            ):
+                return dict(_usage_cache_val)
+
     os.makedirs(config.DATA_DIR, exist_ok=True)
     disk = shutil.disk_usage(config.DATA_DIR)
     footage_bytes, footage_count = _dir_size_and_count(config.FOOTAGE_DIR, _VIDEO_EXTS)
     snapshot_bytes, snapshot_count = _dir_size_and_count(config.SNAPSHOTS_DIR, _IMAGE_EXTS)
     quota_bytes = int(max(0.05, float(config.MAX_FOOTAGE_DISK_GB)) * (1024**3))
     quota_pct = round(min(100.0, (footage_bytes / quota_bytes) * 100.0), 1) if quota_bytes else 0.0
-    return {
+    result = {
         "disk_total_gb": round(disk.total / (1024**3), 2),
         "disk_used_gb": round(disk.used / (1024**3), 2),
         "disk_free_gb": round(disk.free / (1024**3), 2),
@@ -64,6 +95,11 @@ def get_storage_usage() -> dict[str, Any]:
         "quota_used_pct": quota_pct,
         "retention_days": int(config.FOOTAGE_RETENTION_DAYS),
     }
+    with _usage_cache_lock:
+        _usage_cache_key = cache_key
+        _usage_cache_ts = now
+        _usage_cache_val = dict(result)
+    return result
 
 
 def _safe_within(base_dir: str, path: str, exts: tuple[str, ...]) -> str | None:
@@ -183,6 +219,7 @@ def _run_retention_sweep_locked(
             except OSError:
                 pass
 
+    ids_to_prune: list[int] = []
     for mtime, size, resolved in candidates:
         expired = mtime < footage_cutoff_ts
         over_quota = total_footage_bytes > quota_bytes
@@ -201,11 +238,14 @@ def _run_retention_sweep_locked(
         deleted_footage += 1
         freed_bytes += size
         total_footage_bytes = max(0, total_footage_bytes - size)
-        for fid in path_to_ids.get(resolved, []):
-            try:
-                db.delete_footage(fid)
-            except Exception as exc:
-                logger.warning("Failed to prune footage DB row id=%s: %s", fid, exc)
+        ids_to_prune.extend(path_to_ids.get(resolved, []))
+
+    if ids_to_prune:
+        try:
+            db.delete_footage_batch(ids_to_prune)
+        except Exception as exc:
+            logger.warning("Failed to batch-prune footage DB rows: %s", exc)
+    invalidate_storage_cache()
 
     if os.path.isdir(config.SNAPSHOTS_DIR):
         try:

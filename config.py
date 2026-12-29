@@ -151,6 +151,9 @@ def redact_camera_source(source: object) -> str:
         # even when passwords contain literal '?' or '#' characters.
         if "@" in authority:
             authority = authority.rsplit("@", 1)[1]
+        # Reject unencoded '/' inside userinfo (which leaves '@' in path/query/fragment)
+        if "@" in path_and_more:
+            return "[redacted-url]"
         # Strip query/fragment/params from display string so token/password params never leak
         clean_path = path_and_more.split("?", 1)[0].split("#", 1)[0].split(";", 1)[0]
         if not authority:
@@ -401,13 +404,21 @@ def _load_or_create_local_secret(data_dir: str) -> str:
                 return existing
         os.makedirs(data_dir, exist_ok=True)
         generated = secrets.token_hex(32)
-        with open(secret_file, "w", encoding="utf-8") as fh:
-            fh.write(generated)
         try:
-            os.chmod(secret_file, 0o600)
-        except OSError:
-            pass
-        return generated
+            fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(generated)
+            try:
+                os.chmod(secret_file, 0o600)
+            except OSError:
+                pass
+            return generated
+        except FileExistsError:
+            with open(secret_file, "r", encoding="utf-8") as fh:
+                existing = fh.read().strip()
+            if len(existing) >= 32:
+                return existing
+            return generated
     except OSError:
         return secrets.token_hex(32)
 
@@ -422,6 +433,20 @@ LOGIN_RATE_LIMIT_ATTEMPTS = _env_int("LOGIN_RATE_LIMIT_ATTEMPTS", 5, minimum=1)
 LOGIN_RATE_LIMIT_WINDOW_SEC = _env_int("LOGIN_RATE_LIMIT_WINDOW_SEC", 60, minimum=5)
 MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 10, minimum=1)
 MAX_CONCURRENT_STREAMS = _env_int("MAX_CONCURRENT_STREAMS", 8, minimum=1)
+MAX_CONCURRENT_SSE = _env_int("MAX_CONCURRENT_SSE", 16, minimum=2)
+
+# Dedicated encryption-at-rest key for stored RTSP camera credentials
+# Stored outside SQLite and Git via env var or key file in DATA_DIR.
+CREDENTIALS_ENCRYPTION_KEY = _env("CREDENTIALS_ENCRYPTION_KEY", "")
+CREDENTIALS_ENCRYPTION_PREVIOUS_KEYS = tuple(
+    item.strip()
+    for item in _env("CREDENTIALS_ENCRYPTION_PREVIOUS_KEYS", "").split(",")
+    if item.strip()
+)
+CREDENTIALS_KEY_FILE = _env_path(
+    "CREDENTIALS_KEY_FILE", os.path.join(DATA_DIR, ".credentials.key")
+)
+CREDENTIALS_AUTO_GENERATE_KEY = _env_bool("CREDENTIALS_AUTO_GENERATE_KEY", True)
 
 
 # MJPEG stream server & public URLs
@@ -523,6 +548,17 @@ def validate_security_config() -> None:
 
     if _RAW_STREAM_INTERNAL_TOKEN and len(_RAW_STREAM_INTERNAL_TOKEN) < 16:
         raise ValueError("STREAM_INTERNAL_TOKEN must be at least 16 characters when configured.")
+
+    if CREDENTIALS_ENCRYPTION_KEY or CREDENTIALS_ENCRYPTION_PREVIOUS_KEYS:
+        from sentinel.crypto import CredentialKeyError, validate_fernet_key
+
+        try:
+            if CREDENTIALS_ENCRYPTION_KEY:
+                validate_fernet_key(CREDENTIALS_ENCRYPTION_KEY)
+            for prev_key in CREDENTIALS_ENCRYPTION_PREVIOUS_KEYS:
+                validate_fernet_key(prev_key)
+        except CredentialKeyError as exc:
+            raise ValueError(str(exc)) from exc
 
     if FLASK_DEBUG and FLASK_HOST not in LOOPBACK_HOSTS:
         raise ValueError(

@@ -73,9 +73,12 @@ def send_email_sync(
         else getattr(config, "EMAIL_ATTACH_SNAPSHOT", False)
     )
     if snap is not None and attach:
-        ok, buf = cv2.imencode(".jpg", snap)
-        if ok:
-            msg.attach(MIMEImage(buf.tobytes(), name="alert_snapshot.jpg"))
+        if isinstance(snap, (bytes, bytearray)):
+            msg.attach(MIMEImage(bytes(snap), name="alert_snapshot.jpg"))
+        else:
+            ok, buf = cv2.imencode(".jpg", snap, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                msg.attach(MIMEImage(buf.tobytes(), name="alert_snapshot.jpg"))
 
     tls_context = ssl.create_default_context()
     timeout = getattr(config, "EMAIL_SMTP_TIMEOUT_SEC", 15)
@@ -106,7 +109,9 @@ def send_ntfy_sync(
         return False
 
     try:
-        validated_url = validate_https_webhook_url(base_url, resolve_dns=True)
+        validated_url = validate_https_webhook_url(
+            base_url, resolve_dns=True, fail_on_dns_error=False
+        )
     except ValueError:
         logger.warning("Refusing invalid or restricted NTFY_URL.")
         return False
@@ -319,9 +324,16 @@ class NotificationWorker:
 
     def __init__(self, max_queue_size: int | None = None, alarm_debounce_sec: float = 3.0) -> None:
         size = max_queue_size or getattr(config, "NOTIFICATION_QUEUE_SIZE", 64)
-        self._queue: queue.Queue[NotificationItem | None] = queue.Queue(maxsize=max(4, int(size)))
+        self._max_queue_size = max(4, int(size))
+        self._queue: queue.Queue[NotificationItem | None] = queue.Queue(
+            maxsize=self._max_queue_size
+        )
+        self._alarm_queue: queue.Queue[NotificationItem | None] = queue.Queue(
+            maxsize=max(4, min(16, self._max_queue_size))
+        )
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._alarm_thread: threading.Thread | None = None
         self._alarm_debounce_sec = max(0.5, float(alarm_debounce_sec))
         self._last_alarm_ts = 0.0
         self._last_alert_ts: dict[str, float] = {}
@@ -330,23 +342,32 @@ class NotificationWorker:
         self._lock = threading.Lock()
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
         self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="sentinel-notifier", daemon=True
-        )
-        self._thread.start()
+        if not (self._thread and self._thread.is_alive()):
+            self._thread = threading.Thread(
+                target=self._loop, name="sentinel-notifier", daemon=True
+            )
+            self._thread.start()
+        if not (self._alarm_thread and self._alarm_thread.is_alive()):
+            self._alarm_thread = threading.Thread(
+                target=self._alarm_loop, name="sentinel-alarm", daemon=True
+            )
+            self._alarm_thread.start()
 
     def _enqueue(self, item: NotificationItem) -> bool:
-        try:
-            self._queue.put_nowait(item)
-            return True
-        except queue.Full:
-            with self._lock:
+        target_q = self._alarm_queue if item.kind == "alarm" else self._queue
+        with self._lock:
+            if (self._queue.qsize() + self._alarm_queue.qsize()) >= self._max_queue_size:
                 self._dropped_count += 1
-            logger.warning("Notification queue full; dropped %s notification.", item.kind)
-            return False
+                logger.warning("Notification queue full; dropped %s notification.", item.kind)
+                return False
+            try:
+                target_q.put_nowait(item)
+                return True
+            except queue.Full:
+                self._dropped_count += 1
+                logger.warning("Notification queue full; dropped %s notification.", item.kind)
+                return False
 
     def trigger_alarm(self, critical: bool = False) -> bool:
         if not config.ALARM_ENABLED:
@@ -433,16 +454,21 @@ class NotificationWorker:
         need_snap = bool(settings.get("email_enabled")) and bool(
             settings.get("include_snapshot")
         )
-        copied_snap = (
-            snap.copy() if (need_snap and snap is not None and hasattr(snap, "copy")) else None
-        )
+        encoded_snap: bytes | None = None
+        if need_snap and snap is not None:
+            if isinstance(snap, (bytes, bytearray)):
+                encoded_snap = bytes(snap)
+            else:
+                ok_enc, enc_buf = cv2.imencode(".jpg", snap, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if ok_enc:
+                    encoded_snap = enc_buf.tobytes()
         enqueued = self._enqueue(
             NotificationItem(
                 kind="alert",
                 subject=subject,
                 body=body,
                 critical=critical,
-                snap=copied_snap,
+                snap=encoded_snap,
                 severity=eff_sev,
                 alert_type=norm_type,
             )
@@ -455,10 +481,28 @@ class NotificationWorker:
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {
-                "queued": self._queue.qsize(),
+                "queued": self._queue.qsize() + self._alarm_queue.qsize(),
                 "sent": self._sent_count,
                 "dropped": self._dropped_count,
             }
+
+    def _alarm_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                item = self._alarm_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                self._alarm_queue.task_done()
+                break
+            try:
+                if self._play_alarm(item.critical):
+                    with self._lock:
+                        self._sent_count += 1
+            except Exception as exc:
+                logger.error("Alarm playback failed: %s", type(exc).__name__)
+            finally:
+                self._alarm_queue.task_done()
 
     def _play_alarm(self, critical: bool) -> bool:
         if winsound is None:
@@ -565,9 +609,12 @@ class NotificationWorker:
 
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        for q in (self._queue, self._alarm_queue):
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
+        if self._alarm_thread and self._alarm_thread.is_alive():
+            self._alarm_thread.join(timeout=timeout)

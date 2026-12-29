@@ -450,6 +450,16 @@ export function ZonesPage() {
                   </div>
                 </div>
 
+                {zoneType === 'privacy_mask' ? (
+                  <div className="notice-banner" role="note">
+                    <span>
+                      New privacy masks apply immediately to new frames, recordings, and snapshots
+                      going forward; they do not retroactively redact previously recorded footage or
+                      stored snapshots.
+                    </span>
+                  </div>
+                ) : null}
+
                 <div className="toolbar-inline">
                   <label htmlFor="vertex-x" className="field__label">
                     X (%)
@@ -638,7 +648,10 @@ export function ZonesPage() {
 
           <div className="panel__body">
             <p className="panel__meta">
-              Privacy masks are applied immediately after frame capture, before live MJPEG streams, alert snapshots, video recordings, AI inference, or external notifications receive image pixels.
+              Privacy masks are applied immediately after frame capture, before live MJPEG streams,
+              alert snapshots, video recordings, AI inference, or external notifications receive
+              image pixels. Newly configured privacy masks apply prospectively and do not
+              retroactively redact previously recorded footage or previously captured snapshots.
             </p>
           </div>
         </section>

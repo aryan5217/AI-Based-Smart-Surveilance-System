@@ -3,10 +3,12 @@ import { Grid2x2, RefreshCw, Square } from 'lucide-react';
 import { api } from '../api/client';
 import { CameraFeedTile } from '../components/CameraFeedTile';
 import { Modal } from '../components/Modal';
+import { useAuth } from '../context/AuthContext';
 import { useEvents } from '../context/EventsContext';
 import type { CameraItem } from '../types/api';
 
 export function LiveMonitoringPage() {
+  const { canOperate } = useAuth();
   const { cameraOverrides, clearCameraOverrides } = useEvents();
   const [cameras, setCameras] = useState<CameraItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -131,7 +133,7 @@ export function LiveMonitoringPage() {
               camera={camera}
               busy={busyCamera === camera.name}
               paused={expandedCameraName === camera.name}
-              onToggleEnabled={(cam) => void handleToggleEnabled(cam)}
+              onToggleEnabled={canOperate ? (cam) => void handleToggleEnabled(cam) : undefined}
               onExpand={(cam) => setExpandedCameraName(cam.name)}
             />
           ))}
@@ -149,7 +151,7 @@ export function LiveMonitoringPage() {
             camera={expandedCamera}
             busy={busyCamera === expandedCamera.name}
             embedded
-            onToggleEnabled={(cam) => void handleToggleEnabled(cam)}
+            onToggleEnabled={canOperate ? (cam) => void handleToggleEnabled(cam) : undefined}
             hideExpand
           />
         ) : null}

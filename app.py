@@ -153,6 +153,7 @@ _login_limiter = LoginRateLimiter(
     config.LOGIN_RATE_LIMIT_WINDOW_SEC,
 )
 _stream_semaphore = threading.BoundedSemaphore(config.MAX_CONCURRENT_STREAMS)
+_sse_semaphore = threading.BoundedSemaphore(getattr(config, "MAX_CONCURRENT_SSE", 16))
 
 
 def _client_ip() -> str:
@@ -846,8 +847,15 @@ def create_app(
 
             def generate_local():
                 last_check = time.monotonic()
+                stream_epoch = db.get_revocation_epoch()
                 try:
                     while True:
+                        if not camera_manager.has_camera(decoded_name):
+                            break
+                        if db.is_session_locally_revoked(sid, stream_epoch):
+                            if not _session_can_access_camera(sid, decoded_name):
+                                break
+                            stream_epoch = db.get_revocation_epoch()
                         now = time.monotonic()
                         if now - last_check >= check_interval:
                             last_check = now
@@ -855,8 +863,10 @@ def create_app(
                                 break
                         frame_bytes = camera_manager.get_latest_frame(decoded_name)
                         if frame_bytes:
-                            if not _session_can_access_camera(sid, decoded_name):
-                                break
+                            if db.is_session_locally_revoked(sid, stream_epoch):
+                                if not _session_can_access_camera(sid, decoded_name):
+                                    break
+                                stream_epoch = db.get_revocation_epoch()
                             yield (
                                 b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
                                 + frame_bytes
@@ -899,9 +909,14 @@ def create_app(
 
         def generate():
             last_check = time.monotonic()
+            stream_epoch = db.get_revocation_epoch()
             read_fn = getattr(upstream, "read1", upstream.read)
             try:
                 while True:
+                    if db.is_session_locally_revoked(sid, stream_epoch):
+                        if not _session_can_access_camera(sid, decoded_name):
+                            break
+                        stream_epoch = db.get_revocation_epoch()
                     now = time.monotonic()
                     if now - last_check >= check_interval:
                         last_check = now
@@ -918,10 +933,15 @@ def create_app(
                         break
                     if not chunk:
                         break
-                    # Always re-verify session and camera scope before delivering chunk
-                    if not _session_can_access_camera(sid, decoded_name):
-                        break
-                    last_check = time.monotonic()
+                    if db.is_session_locally_revoked(sid, stream_epoch):
+                        if not _session_can_access_camera(sid, decoded_name):
+                            break
+                        stream_epoch = db.get_revocation_epoch()
+                    now = time.monotonic()
+                    if now - last_check >= check_interval:
+                        last_check = now
+                        if not _session_can_access_camera(sid, decoded_name):
+                            break
                     yield chunk
             finally:
                 cleanup()
@@ -937,7 +957,7 @@ def create_app(
     @flask_app.route("/api/events", methods=["GET"])
     def stream_events():
         """Authenticated Server-Sent Events stream with live session & Viewer RBAC filtering."""
-        if not _stream_semaphore.acquire(blocking=False):
+        if not _sse_semaphore.acquire(blocking=False):
             return jsonify({"error": "Maximum concurrent event streams reached"}), 503
 
         sid = session.get("sid")
@@ -945,7 +965,15 @@ def create_app(
         keepalive = max(0.2, float(config.SSE_KEEPALIVE_SEC))
         check_interval = max(0.05, float(config.STREAM_SESSION_CHECK_INTERVAL_SEC))
         poll_timeout = min(keepalive, check_interval)
-        cleanup = _make_stream_guard(lambda: event_bus.unsubscribe(sub_id))
+        released = {"done": False}
+
+        def cleanup() -> None:
+            if not released["done"]:
+                released["done"] = True
+                try:
+                    event_bus.unsubscribe(sub_id)
+                finally:
+                    _sse_semaphore.release()
 
         def generate():
             last_keepalive = time.monotonic()
@@ -1436,9 +1464,7 @@ def create_app(
         scope = _allowed_cameras_scope()
         if scope is not None:
             target_base = os.path.basename(full_path)
-            permitted_rows, _ = db.query_footage(limit=config.MAX_API_LIMIT, allowed_cameras=scope)
-            allowed_files = {os.path.basename(r.get("filepath") or "") for r in permitted_rows}
-            if target_base not in allowed_files:
+            if not db.viewer_can_access_footage_file(target_base, scope):
                 _audit("footage_read", "denied", detail="RBAC blocked direct footage filename")
                 return jsonify({"error": "Forbidden"}), 403
         return _send_video_file(full_path)

@@ -265,12 +265,13 @@ export function AlertsPage() {
 
   const handleClearAll = async () => {
     setClearing(true);
+    setModalError(null);
     try {
       await api.clearAlerts();
       setClearModalOpen(false);
       await Promise.all([loadAlerts(), refreshUnreadAlerts()]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to clear alerts');
+      setModalError(err instanceof Error ? err.message : 'Failed to clear alerts');
     } finally {
       setClearing(false);
     }
@@ -321,7 +322,10 @@ export function AlertsPage() {
               type="button"
               className="btn btn--danger"
               disabled={total === 0}
-              onClick={() => setClearModalOpen(true)}
+              onClick={() => {
+                setModalError(null);
+                setClearModalOpen(true);
+              }}
             >
               <Trash2 size={15} strokeWidth={1.6} aria-hidden="true" />
               Clear all
@@ -432,6 +436,28 @@ export function AlertsPage() {
               <option value="resolved">Resolved</option>
             </select>
           </div>
+
+          <div className="field filter-bar__item">
+            <label htmlFor="alerts-unacked" className="checkbox-row">
+              <input
+                id="alerts-unacked"
+                type="checkbox"
+                checked={unackedOnly}
+                onChange={(e) => updateParam('unacknowledged', e.target.checked ? 'true' : '')}
+              />
+              <span>Unacknowledged only</span>
+            </label>
+          </div>
+
+          {search || severity || alertType || camera || statusFilter || unackedOnly ? (
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => setSearchParams({}, { replace: true })}
+            >
+              Reset filters
+            </button>
+          ) : null}
         </div>
 
         {loading ? (
@@ -775,10 +801,20 @@ export function AlertsPage() {
         isOpen={clearModalOpen}
         title="Clear all alerts"
         size="sm"
-        onClose={() => setClearModalOpen(false)}
+        onClose={() => {
+          setModalError(null);
+          setClearModalOpen(false);
+        }}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setClearModalOpen(false)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setModalError(null);
+                setClearModalOpen(false);
+              }}
+            >
               Cancel
             </button>
             <button
@@ -792,9 +828,16 @@ export function AlertsPage() {
           </>
         }
       >
-        <p>
-          This permanently deletes all {total} alert records from SQLite. Recorded video clips and audit log entries remain intact.
-        </p>
+        <div className="meter-list">
+          {modalError ? (
+            <div className="notice-banner notice-banner--danger" role="alert">
+              <span>{modalError}</span>
+            </div>
+          ) : null}
+          <p>
+            This permanently deletes all {total} alert records from SQLite. Recorded video clips and audit log entries remain intact.
+          </p>
+        </div>
       </Modal>
     </>
   );

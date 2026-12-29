@@ -58,6 +58,16 @@ class SentinelRuntime:
             config.validate_security_config()
             db.init_db()
             event_bus.reopen()
+            # Prime CPU percent & video codec probe once at startup
+            try:
+                import psutil
+
+                psutil.cpu_percent(interval=None)
+            except Exception as exc:
+                logger.debug("psutil cpu_percent warm-up skipped: %s", exc)
+            from sentinel.recorder import probe_recording_codec
+
+            probe_recording_codec()
             self.notifier.start()
             if self.enable_ai:
                 self.model_manager.load()
@@ -125,7 +135,12 @@ class SentinelRuntime:
         try:
             from waitress.server import create_server
 
-            waitress_threads = max(20, int(config.MAX_CONCURRENT_STREAMS) * 2 + 8)
+            waitress_threads = max(
+                24,
+                int(config.MAX_CONCURRENT_STREAMS)
+                + int(getattr(config, "MAX_CONCURRENT_SSE", 16))
+                + 10,
+            )
             self._server = create_server(
                 self.flask_app,
                 host=config.FLASK_HOST,

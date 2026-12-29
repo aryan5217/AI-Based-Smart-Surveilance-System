@@ -457,7 +457,10 @@ export function SettingsPage() {
                               <button
                                 type="button"
                                 className="btn btn--sm btn--danger"
-                                onClick={() => setDeleteFaceTarget(face)}
+                                onClick={() => {
+                                  setModalError(null);
+                                  setDeleteFaceTarget(face);
+                                }}
                                 aria-label={`Remove ${face.name}`}
                               >
                                 <Trash2 size={14} strokeWidth={1.6} aria-hidden="true" />

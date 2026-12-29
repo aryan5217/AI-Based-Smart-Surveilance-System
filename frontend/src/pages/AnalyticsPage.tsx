@@ -143,10 +143,23 @@ export function AnalyticsPage() {
         </div>
       ) : null}
 
-      {loading || !data ? (
-        <div className="panel skeleton-stack">
+      {loading ? (
+        <div className="panel skeleton-stack" role="status" aria-busy="true">
+          <span className="visually-hidden">Loading analytics report</span>
           <div className="skeleton skeleton--tall" />
         </div>
+      ) : !data ? (
+        <section className="panel">
+          <div className="state-box">
+            <p className="state-box__title">Analytics data unavailable</p>
+            <p className="state-box__desc">
+              Unable to load analytics metrics from the backend. Retry once connectivity is restored.
+            </p>
+            <button type="button" className="btn btn--sm" onClick={() => void loadAnalytics()}>
+              Retry
+            </button>
+          </div>
+        </section>
       ) : (
         <>
           <section className="kpi-grid" aria-label="Analytics totals">

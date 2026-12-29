@@ -16,6 +16,7 @@ import math
 import os
 import secrets
 import sqlite3
+import threading
 from typing import Any, Iterator
 
 import config
@@ -23,6 +24,33 @@ from sentinel import db_phase4 as _p4
 
 DB_PATH = config.DB_PATH
 MAX_ALERTS_IN_DB = config.MAX_ALERTS_IN_DB
+
+_REVOCATION_LOCK = threading.Lock()
+_REVOKED_SID_HASHES: set[str] = set()
+_REVOCATION_EPOCH = 0
+
+
+def get_revocation_epoch() -> int:
+    with _REVOCATION_LOCK:
+        return _REVOCATION_EPOCH
+
+
+def mark_user_sessions_revoked() -> None:
+    global _REVOCATION_EPOCH
+    with _REVOCATION_LOCK:
+        _REVOCATION_EPOCH += 1
+
+
+def is_session_locally_revoked(sid: str | None, seen_epoch: int) -> bool:
+    if not config.AUTH_REQUIRED:
+        return False
+    if not sid or not isinstance(sid, str):
+        return True
+    sid_hash = _hash_sid(sid)
+    with _REVOCATION_LOCK:
+        if _REVOCATION_EPOCH != seen_epoch:
+            return True
+        return sid_hash in _REVOKED_SID_HASHES
 
 
 def _local_now() -> datetime:
@@ -362,8 +390,13 @@ def revoke_session(sid: str | None) -> None:
     """Revoke an existing server-side session immediately."""
     if not sid or not isinstance(sid, str):
         return
+    sid_hash = _hash_sid(sid)
+    with _REVOCATION_LOCK:
+        if len(_REVOKED_SID_HASHES) > 2000:
+            _REVOKED_SID_HASHES.clear()
+        _REVOKED_SID_HASHES.add(sid_hash)
     with db_connection() as conn:
-        conn.execute("UPDATE sessions SET revoked = 1 WHERE sid = ?", (_hash_sid(sid),))
+        conn.execute("UPDATE sessions SET revoked = 1 WHERE sid = ?", (sid_hash,))
 
 
 # ── SECURITY AUDIT LOG ───────────────────────────────────────
@@ -887,6 +920,7 @@ def acknowledge_alert(alert_id: int, actor: str | None = None) -> bool:
 
 def clear_alerts() -> int:
     with db_connection() as conn:
+        conn.execute("DELETE FROM alert_history")
         cur = conn.execute("DELETE FROM alerts")
         return cur.rowcount
 
@@ -1106,18 +1140,63 @@ def delete_footage(footage_id: int) -> bool:
         return cur.rowcount > 0
 
 
+def delete_footage_batch(footage_ids: list[int]) -> int:
+    clean_ids = [int(i) for i in footage_ids]
+    if not clean_ids:
+        return 0
+    with db_connection() as conn:
+        cur = conn.execute(
+            "DELETE FROM footage WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(clean_ids),),
+        )
+        return cur.rowcount
+
+
+def viewer_can_access_footage_file(filename: str, allowed_cameras: list[str]) -> bool:
+    """Direct indexed RBAC check for /footage/<filename> with no 500-row cap."""
+    clean_base = os.path.basename(str(filename or "").strip())
+    if not clean_base or not allowed_cameras:
+        return False
+    allowed_json = json.dumps([str(c) for c in allowed_cameras])
+    with db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM footage
+            WHERE (filepath = ? OR filepath LIKE ? ESCAPE '\\')
+              AND camera_name IN (SELECT value FROM json_each(?))
+            LIMIT 1
+            """,
+            (clean_base, f"%/{_escape_like(clean_base)}", allowed_json),
+        ).fetchone()
+    return row is not None
+
+
 # ── CAMERAS & ENGINE HEARTBEATS ──────────────────────────────
 
 def sync_configured_cameras(cameras_cfg: list[dict[str, Any]]) -> None:
+    from sentinel.crypto import encrypt_camera_source
+    from sentinel.zones import validate_camera_source
+
     now_str = _fmt_dt(_local_now())
     with db_connection() as conn:
+        existing_names = {
+            str(r["name"]) for r in conn.execute("SELECT name FROM cameras").fetchall()
+        }
         for cam in cameras_cfg:
             name = str(cam.get("name") or "").strip()
-            if not name:
+            if not name or name in existing_names:
                 continue
             raw_source = str(cam.get("id", "0"))
-            source = config.redact_camera_source(raw_source)
             cam_type = str(cam.get("type", "webcam"))
+            if cam_type.strip().lower() == "rtsp":
+                try:
+                    raw_source, cam_type = validate_camera_source(
+                        raw_source, "rtsp", resolve_dns=False
+                    )
+                except ValueError:
+                    continue
+            source = config.redact_camera_source(raw_source)
+            stored_raw = encrypt_camera_source(raw_source, cam_type)
             conn.execute(
                 """
                 INSERT INTO cameras (
@@ -1126,8 +1205,9 @@ def sync_configured_cameras(cameras_cfg: list[dict[str, Any]]) -> None:
                 VALUES (?, ?, ?, ?, 1, 'offline', ?)
                 ON CONFLICT(name) DO NOTHING
                 """,
-                (name, source, raw_source, cam_type, now_str),
+                (name, source, stored_raw, cam_type, now_str),
             )
+            existing_names.add(name)
 
 
 def get_cameras() -> list[dict[str, Any]]:
@@ -1267,7 +1347,7 @@ def update_user(
     allowed_cameras: list[str] | None = None,
     password: str | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
-    return _p4.update_user(
+    user, should_revoke = _p4.update_user(
         db_connection,
         user_id,
         role=role,
@@ -1275,10 +1355,16 @@ def update_user(
         allowed_cameras=allowed_cameras,
         password=password,
     )
+    if should_revoke:
+        mark_user_sessions_revoked()
+    return user, should_revoke
 
 
 def delete_user(user_id: int) -> bool:
-    return _p4.delete_user(db_connection, user_id)
+    deleted = _p4.delete_user(db_connection, user_id)
+    if deleted:
+        mark_user_sessions_revoked()
+    return deleted
 
 
 def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
@@ -1286,7 +1372,10 @@ def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
 
 
 def revoke_user_sessions(*, user_id: int | None = None, username: str | None = None) -> int:
-    return _p4.revoke_user_sessions(db_connection, user_id=user_id, username=username)
+    count = _p4.revoke_user_sessions(db_connection, user_id=user_id, username=username)
+    if count > 0:
+        mark_user_sessions_revoked()
+    return count
 
 
 def get_camera_runtime_source(name: str) -> tuple[int | str | None, str]:
@@ -1302,6 +1391,7 @@ def upsert_camera_config(
     enabled: bool = True,
     existing_name: str | None = None,
     only_create: bool = False,
+    preserve_existing_source: bool = False,
 ) -> dict[str, Any]:
     return _p4.upsert_camera_config(
         db_connection,
@@ -1312,6 +1402,7 @@ def upsert_camera_config(
         enabled=enabled,
         existing_name=existing_name,
         only_create=only_create,
+        preserve_existing_source=preserve_existing_source,
     )
 
 
@@ -1419,6 +1510,12 @@ def record_notification_log(
         status=status,
         detail=detail,
     )
+
+
+def rotate_camera_credentials(new_key: str) -> int:
+    from sentinel.crypto import rotate_camera_credentials as _rotate
+
+    return _rotate(db_connection, new_key)
 
 
 def get_notification_logs(limit: int = 50) -> list[dict[str, Any]]:

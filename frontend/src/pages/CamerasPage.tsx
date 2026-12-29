@@ -334,7 +334,10 @@ export function CamerasPage() {
                                 type="button"
                                 className="btn btn--sm btn--danger"
                                 aria-label={`Remove ${cam.name}`}
-                                onClick={() => setDeleteTarget(cam)}
+                                onClick={() => {
+                                  setModalError(null);
+                                  setDeleteTarget(cam);
+                                }}
                               >
                                 <Trash2 size={14} strokeWidth={1.6} aria-hidden="true" />
                               </button>

@@ -225,7 +225,9 @@ class ModelManager:
             return []
         p_conf = person_conf if person_conf is not None else config.PERSON_DETECTION_CONF
         g_conf = general_conf if general_conf is not None else config.GENERAL_OBJECT_CONF
-        watch_set = set(PRIMARY_THREATS) | set(config.COMMON_OBJECT_CLASSES) | {config.PERSON_CLASS}
+        watch_set = frozenset(PRIMARY_THREATS) | frozenset(config.COMMON_OBJECT_CLASSES) | {
+            config.PERSON_CLASS
+        }
 
         with self._lock:
             if self.primary_model is None:

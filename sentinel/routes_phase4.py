@@ -14,6 +14,7 @@ from flask import Flask, Response, jsonify, request, session
 import config
 import database as db
 from sentinel import demo as demo_engine
+from sentinel.crypto import CredentialKeyError
 from sentinel.events import event_bus
 from sentinel.notifier import send_test_notification
 from sentinel.zones import test_camera_connection
@@ -26,7 +27,7 @@ def _safe_csv_cell(value: Any) -> str:
     text = str("" if value is None else value)
     if text and text[0] in ("=", "+", "-", "@", "|", "\t", "\r"):
         return "'" + text
-    stripped = text.lstrip(" \t\r\n\x0b\x0c")
+    stripped = text.lstrip()
     if stripped and stripped[0] in ("=", "+", "-", "@", "|"):
         return "'" + text
     return text
@@ -207,6 +208,8 @@ def register_phase4_routes(
             return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        except CredentialKeyError as exc:
+            return jsonify({"error": str(exc)}), 503
 
         if camera_manager is not None:
             camera_manager.add_or_update_camera(saved["name"])
@@ -250,27 +253,31 @@ def register_phase4_routes(
             data.get("type") or data.get("camera_type") or existing.get("camera_type") or "webcam"
         )
         incoming_source = data.get("source")
-        if incoming_source is None or str(incoming_source).strip() == "":
-            raw_source, _ = db.get_camera_runtime_source(decoded_name)
-            effective_source = raw_source if raw_source is not None else existing.get("source")
-        elif str(incoming_source).strip() == str(existing.get("source")):
-            raw_source, _ = db.get_camera_runtime_source(decoded_name)
-            effective_source = raw_source if raw_source is not None else incoming_source
-        else:
-            effective_source = incoming_source
+        incoming_str = "" if incoming_source is None else str(incoming_source).strip()
+        existing_display = str(existing.get("source") or "").strip()
+        preserving_source = (
+            incoming_source is None
+            or incoming_str == ""
+            or incoming_str == existing_display
+            or config.redact_camera_source(incoming_str).lower() == existing_display.lower()
+            and "@" not in incoming_str
+        )
 
         try:
             enabled = _parse_bool_field(data, "enabled", bool(existing["enabled"]))
             saved = db.upsert_camera_config(
                 name=new_name,
-                source=effective_source,
+                source=incoming_source,
                 camera_type=new_type,
                 settings=data.get("settings"),
                 enabled=enabled,
                 existing_name=decoded_name,
+                preserve_existing_source=preserving_source,
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        except CredentialKeyError as exc:
+            return jsonify({"error": str(exc)}), 503
 
         if camera_manager is not None:
             camera_manager.add_or_update_camera(saved["name"], old_name=decoded_name)

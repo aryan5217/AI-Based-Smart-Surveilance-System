@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import logging
 import re
 import sqlite3
 from typing import Any
@@ -11,6 +12,13 @@ from typing import Any
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import config
+from sentinel.crypto import (
+    CredentialKeyError,
+    decrypt_camera_source,
+    encrypt_camera_source,
+    is_encrypted,
+    needs_encryption,
+)
 from sentinel.zones import (
     DEFAULT_CAMERA_SETTINGS,
     validate_camera_name,
@@ -28,6 +36,7 @@ _USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,40}$")
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 _DUMMY_HASH = generate_password_hash("sentinel-user-timing-equalizer", method="scrypt")
 MAX_NOTIFICATION_LOGS = 500
+logger = logging.getLogger("sentinel.db_phase4")
 
 
 def _now_str() -> str:
@@ -206,8 +215,17 @@ def init_phase4_schema(cur: sqlite3.Cursor) -> None:
     for stmt in (
         "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE)",
         "CREATE INDEX IF NOT EXISTS idx_sessions_admin ON sessions(admin_id)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_admin_nocase ON sessions(admin_id COLLATE NOCASE)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)",
         "CREATE INDEX IF NOT EXISTS idx_zones_camera ON camera_zones(camera_name)",
         "CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status)",
+        "CREATE INDEX IF NOT EXISTS idx_alerts_cam_id ON alerts(camera_name, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_alerts_sev_id ON alerts(severity, id)",
+        (
+            "CREATE INDEX IF NOT EXISTS idx_footage_cam_started "
+            "ON footage(camera_name, started_at DESC)"
+        ),
+        "CREATE INDEX IF NOT EXISTS idx_footage_trigger ON footage(trigger COLLATE NOCASE)",
         "CREATE INDEX IF NOT EXISTS idx_alert_history_alert ON alert_history(alert_id)",
         "CREATE INDEX IF NOT EXISTS idx_notif_log_id ON notification_log(id)",
     ):
@@ -215,6 +233,31 @@ def init_phase4_schema(cur: sqlite3.Cursor) -> None:
             cur.execute(stmt)
         except sqlite3.OperationalError:
             pass
+
+    migrate_plaintext_camera_sources(cur)
+
+
+def migrate_plaintext_camera_sources(cur: sqlite3.Cursor) -> int:
+    """Encrypt any legacy plaintext RTSP/network camera sources in place."""
+    rows = cur.execute(
+        "SELECT id, source, source_raw, camera_type FROM cameras"
+    ).fetchall()
+    migrated = 0
+    for row in rows:
+        cam_type = str(row["camera_type"] or "webcam")
+        raw_val = row["source_raw"] if row["source_raw"] not in (None, "") else row["source"]
+        if not raw_val or is_encrypted(raw_val):
+            continue
+        if not needs_encryption(raw_val, cam_type):
+            continue
+        encrypted = encrypt_camera_source(raw_val, cam_type)
+        redacted = config.redact_camera_source(raw_val)
+        cur.execute(
+            "UPDATE cameras SET source = ?, source_raw = ? WHERE id = ?",
+            (redacted, encrypted, int(row["id"])),
+        )
+        migrated += 1
+    return migrated
 
 
 # ── USERS & RBAC ─────────────────────────────────────────────
@@ -505,7 +548,7 @@ def parse_camera_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
 
 
 def get_camera_runtime_source(db_connection, name: str) -> tuple[int | str | None, str]:
-    """Internal helper for CameraManager: returns (unredacted source, camera_type)."""
+    """Internal helper for CameraManager: returns (decrypted source, camera_type)."""
     with db_connection() as conn:
         row = conn.execute(
             "SELECT source, source_raw, camera_type FROM cameras WHERE name = ?",
@@ -520,7 +563,29 @@ def get_camera_runtime_source(db_connection, name: str) -> tuple[int | str | Non
             return int(str(raw_val).strip()), "webcam"
         except (TypeError, ValueError):
             return 0, "webcam"
-    return str(raw_val), cam_type
+    try:
+        decrypted = decrypt_camera_source(str(raw_val), cam_type)
+    except CredentialKeyError:
+        logger.error(
+            "Failed to decrypt stored credentials for camera %r; marking offline.",
+            name,
+        )
+        try:
+            with db_connection() as conn:
+                conn.execute(
+                    "UPDATE cameras SET status = 'offline', last_error = ?, updated_at = ? "
+                    "WHERE name = ?",
+                    (
+                        "Stored credentials cannot be decrypted "
+                        "(check CREDENTIALS_ENCRYPTION_KEY).",
+                        _now_str(),
+                        name,
+                    ),
+                )
+        except sqlite3.Error:
+            pass
+        return None, cam_type
+    return decrypted, cam_type
 
 
 def upsert_camera_config(
@@ -533,14 +598,19 @@ def upsert_camera_config(
     enabled: bool = True,
     existing_name: str | None = None,
     only_create: bool = False,
+    preserve_existing_source: bool = False,
 ) -> dict[str, Any]:
     """Create or update a camera configuration with strict validation & credential redaction."""
     clean_name = validate_camera_name(name)
-    validated_source, norm_type = validate_camera_source(
-        source, camera_type, resolve_dns=(str(camera_type).strip().lower() == "rtsp")
-    )
-    safe_display_source = config.redact_camera_source(validated_source)
     now = _now_str()
+
+    # Validate non-preserved sources outside the SQLite write lock (may perform DNS lookup)
+    prevalidated_source: int | str | None = None
+    prevalidated_type: str | None = None
+    if not preserve_existing_source:
+        prevalidated_source, prevalidated_type = validate_camera_source(
+            source, camera_type, resolve_dns=(str(camera_type).strip().lower() == "rtsp")
+        )
 
     with db_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -550,6 +620,35 @@ def upsert_camera_config(
         ).fetchone()
         if only_create and existing_row is not None:
             raise FileExistsError("A camera with that name already exists.")
+
+        if preserve_existing_source and existing_row is not None:
+            existing_cam_type = str(existing_row["camera_type"] or "webcam")
+            raw_val = (
+                existing_row["source_raw"]
+                if existing_row["source_raw"] not in (None, "")
+                else existing_row["source"]
+            )
+            if existing_cam_type == "webcam":
+                validated_source, norm_type = validate_camera_source(
+                    raw_val, camera_type, resolve_dns=False
+                )
+            else:
+                # Verify decryption succeeds under current key before preserving ciphertext
+                plaintext = decrypt_camera_source(str(raw_val), existing_cam_type)
+                validated_source, norm_type = validate_camera_source(
+                    plaintext, camera_type, resolve_dns=False
+                )
+            safe_display_source = config.redact_camera_source(validated_source)
+            stored_raw_source = encrypt_camera_source(validated_source, norm_type)
+        else:
+            if prevalidated_source is None or prevalidated_type is None:
+                validated_source, norm_type = validate_camera_source(
+                    source, camera_type, resolve_dns=False
+                )
+            else:
+                validated_source, norm_type = prevalidated_source, prevalidated_type
+            safe_display_source = config.redact_camera_source(validated_source)
+            stored_raw_source = encrypt_camera_source(validated_source, norm_type)
         existing_settings = (
             _parse_json_dict(existing_row["config_json"]) if existing_row else None
         )
@@ -583,7 +682,7 @@ def upsert_camera_config(
                     (
                         clean_name,
                         safe_display_source,
-                        str(validated_source),
+                        stored_raw_source,
                         norm_type,
                         1 if enabled else 0,
                         next_status,
@@ -606,7 +705,7 @@ def upsert_camera_config(
                     (
                         clean_name,
                         safe_display_source,
-                        str(validated_source),
+                        stored_raw_source,
                         norm_type,
                         1 if enabled else 0,
                         "connecting" if enabled else "deactivated",
@@ -982,6 +1081,12 @@ def _req_bool(payload: dict[str, Any], key: str, default: bool) -> bool:
 
 
 def update_notification_settings(db_connection, payload: dict[str, Any]) -> dict[str, Any]:
+    # Pre-validate webhook URL (including DNS lookup) BEFORE acquiring SQLite write lock
+    prevalidated_ntfy_url: str | None = None
+    if "ntfy_url" in payload:
+        raw_url = str(payload.get("ntfy_url") or "https://ntfy.sh").strip()[:200]
+        prevalidated_ntfy_url = validate_https_webhook_url(raw_url, resolve_dns=True)
+
     with db_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         existing_row = conn.execute("SELECT * FROM notification_settings WHERE id = 1").fetchone()
@@ -1003,10 +1108,13 @@ def update_notification_settings(db_connection, payload: dict[str, Any]) -> dict
             raise ValueError("telegram_chat_id format is invalid.")
 
         ntfy_enabled = _req_bool(payload, "ntfy_enabled", current["ntfy_enabled"])
-        ntfy_url = str(
-            payload.get("ntfy_url", current["ntfy_url"]) or "https://ntfy.sh"
-        ).strip()[:200]
-        ntfy_url = validate_https_webhook_url(ntfy_url, resolve_dns=True)
+        if prevalidated_ntfy_url is not None:
+            ntfy_url = prevalidated_ntfy_url
+        else:
+            ntfy_url = validate_https_webhook_url(
+                str(current["ntfy_url"] or "https://ntfy.sh").strip()[:200],
+                resolve_dns=False,
+            )
         ntfy_topic = str(payload.get("ntfy_topic", current["ntfy_topic"]) or "").strip()[:100]
         if ntfy_topic and (
             ntfy_topic in (".", "..")

@@ -27,9 +27,5 @@ Object.defineProperty(window, 'localStorage', {
   configurable: true,
 });
 
-if (typeof URL.createObjectURL !== 'function') {
-  URL.createObjectURL = () => 'blob:sentinel-test';
-}
-if (typeof URL.revokeObjectURL !== 'function') {
-  URL.revokeObjectURL = () => {};
-}
+URL.createObjectURL = () => 'blob:sentinel-test';
+URL.revokeObjectURL = () => {};

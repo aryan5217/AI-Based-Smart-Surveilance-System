@@ -82,6 +82,8 @@ export function Layout() {
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const closeDrawerBtnRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const prevPathRef = useRef(location.pathname);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -100,7 +102,11 @@ export function Layout() {
 
   useEffect(() => {
     document.title = `${pageTitle} — ${config?.app_name || 'Sentinel AI'}`;
-  }, [pageTitle, config?.app_name]);
+    if (prevPathRef.current !== location.pathname) {
+      prevPathRef.current = location.pathname;
+      mainRef.current?.focus();
+    }
+  }, [pageTitle, config?.app_name, location.pathname]);
 
   useEffect(() => {
     if (!mobileOpen) return;
@@ -155,7 +161,10 @@ export function Layout() {
         <div
           className="sidebar-scrim"
           role="presentation"
-          onClick={() => setMobileOpen(false)}
+          onClick={() => {
+            setMobileOpen(false);
+            menuBtnRef.current?.focus();
+          }}
         />
       ) : null}
 
@@ -314,7 +323,7 @@ export function Layout() {
           </div>
         </header>
 
-        <main id="main-content" className="main-content" tabIndex={-1}>
+        <main ref={mainRef} id="main-content" className="main-content" tabIndex={-1}>
           <Outlet />
         </main>
       </div>

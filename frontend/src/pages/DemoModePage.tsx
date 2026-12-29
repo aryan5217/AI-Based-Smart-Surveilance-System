@@ -131,7 +131,7 @@ export function DemoModePage() {
             )}
             {feedsPaused ? 'Resume simulated feeds' : 'Pause simulated feeds'}
           </button>
-          {canOperate ? (
+          {canOperate && roleView !== 'viewer' ? (
             <>
               <button
                 type="button"
@@ -208,7 +208,13 @@ export function DemoModePage() {
           </div>
         </div>
         {data ? (
-          <div className="panel__body">
+          <div className="panel__body meter-list">
+            <div className="notice-banner" role="note">
+              <span>
+                Read-only perspective preview: switching roles here only previews demo visibility
+                and does not modify or grant real account privileges.
+              </span>
+            </div>
             <dl className="kv-list">
               <div className="kv-item">
                 <dt>Demo account</dt>

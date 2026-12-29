@@ -289,16 +289,32 @@ def classify_detection_category(label: str) -> str:
     return "object"
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Block loopback, link-local/cloud-metadata, unspecified, and multicast targets."""
-    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+    """Block loopback, link-local/cloud-metadata, CGNAT metadata, reserved, and multicast."""
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
         return True
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         return _is_disallowed_ip(ip_obj.ipv4_mapped)
     return False
 
 
-def validate_https_webhook_url(url: str, *, resolve_dns: bool = True) -> str:
+def validate_https_webhook_url(
+    url: str,
+    *,
+    resolve_dns: bool = True,
+    fail_on_dns_error: bool = False,
+) -> str:
     """Validate an HTTPS outbound notification URL and block loopback/metadata/internal SSRF."""
     raw = str(url or "").strip()
     if not raw or any(ord(ch) < 32 or ch == " " for ch in raw):
@@ -311,6 +327,7 @@ def validate_https_webhook_url(url: str, *, resolve_dns: bool = True) -> str:
         or parsed.password
         or parsed.query
         or parsed.fragment
+        or "@" in (parsed.path or "")
     ):
         raise ValueError("Webhook URL must be a clean https:// URL without embedded credentials.")
     host = parsed.hostname.strip().lower().rstrip(".")
@@ -330,8 +347,9 @@ def validate_https_webhook_url(url: str, *, resolve_dns: bool = True) -> str:
                 resolved_ip = ipaddress.ip_address(sockaddr[0])
                 if _is_disallowed_ip(resolved_ip) or resolved_ip.is_private:
                     raise ValueError("Webhook hostname resolves to a restricted address.")
-        except socket.gaierror:
-            pass
+        except socket.gaierror as exc:
+            if fail_on_dns_error:
+                raise ValueError("Webhook hostname could not be resolved.") from exc
     return raw
 
 
@@ -340,6 +358,7 @@ def validate_camera_source(
     camera_type: str = "webcam",
     *,
     resolve_dns: bool = True,
+    fail_on_dns_error: bool = False,
 ) -> tuple[int | str, str]:
     """
     Validate a USB webcam index (0..15) or RTSP/RTSPS URL while preventing SSRF
@@ -372,6 +391,15 @@ def validate_camera_source(
         raise ValueError("Network cameras must use an rtsp:// or rtsps:// URL.")
     if not parsed.hostname:
         raise ValueError("RTSP URL must include a valid hostname or IP address.")
+    if (
+        "@" in (parsed.path or "")
+        or "@" in (parsed.query or "")
+        or "@" in (parsed.fragment or "")
+    ):
+        raise ValueError(
+            "RTSP URL contains unencoded '@' outside credentials; "
+            "percent-encode special characters in username/password."
+        )
 
     host = parsed.hostname.strip().lower().rstrip(".")
     if host in ("localhost", "localhost.localdomain", "metadata.google.internal"):
@@ -397,8 +425,9 @@ def validate_camera_source(
                 resolved_ip = ipaddress.ip_address(sockaddr[0])
                 if _is_disallowed_ip(resolved_ip):
                     raise ValueError("RTSP hostname resolves to a restricted address.")
-        except socket.gaierror:
-            pass
+        except socket.gaierror as exc:
+            if fail_on_dns_error:
+                raise ValueError("RTSP hostname could not be resolved.") from exc
 
     return raw, "rtsp"
 
@@ -535,9 +564,34 @@ def test_camera_connection(
     """
     norm_kind = str(camera_type or "webcam").strip().lower()
     validated_source, norm_type = validate_camera_source(
-        source, norm_kind, resolve_dns=(norm_kind == "rtsp")
+        source,
+        norm_kind,
+        resolve_dns=(norm_kind == "rtsp"),
+        fail_on_dns_error=(norm_kind == "rtsp"),
     )
     safe_source = config.redact_camera_source(validated_source)
+    bounded_timeout = max(0.5, min(float(timeout_sec), 6.0))
+    started = time.perf_counter()
+
+    # Fast bounded TCP reachability pre-check for RTSP so hung hosts never pin _PROBE_SEMAPHORE
+    if norm_type == "rtsp":
+        parsed = urllib.parse.urlparse(str(validated_source))
+        port = parsed.port or (322 if parsed.scheme.lower() == "rtsps" else 554)
+        host = (parsed.hostname or "").strip()
+        try:
+            with socket.create_connection((host, port), timeout=min(bounded_timeout, 2.5)):
+                pass
+        except OSError:
+            return {
+                "reachable": False,
+                "source": safe_source,
+                "type": norm_type,
+                "width": 0,
+                "height": 0,
+                "latency_ms": int(round((time.perf_counter() - started) * 1000)),
+                "message": "Unable to reach RTSP host/port within timeout.",
+            }
+
     if not _PROBE_SEMAPHORE.acquire(blocking=False):
         return {
             "reachable": False,
@@ -556,7 +610,6 @@ def test_camera_connection(
         "height": 0,
         "message": "Connection test timed out.",
     }
-    started = time.perf_counter()
 
     def _probe() -> None:
         cap = None
@@ -565,10 +618,20 @@ def test_camera_connection(
         local_h = 0
         local_msg = "Camera connection probe failed."
         try:
-            cap = cv2.VideoCapture(validated_source)
             open_to = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
             read_to = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
-            ms = max(500, int(timeout_sec * 1000))
+            ms = max(500, int(bounded_timeout * 1000))
+            if norm_type == "rtsp" and open_to is not None and read_to is not None:
+                try:
+                    cap = cv2.VideoCapture(
+                        validated_source,
+                        cv2.CAP_FFMPEG,
+                        [open_to, ms, read_to, ms],
+                    )
+                except TypeError:
+                    cap = cv2.VideoCapture(validated_source)
+            else:
+                cap = cv2.VideoCapture(validated_source)
             if open_to is not None:
                 cap.set(open_to, ms)
             if read_to is not None:

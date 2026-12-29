@@ -55,6 +55,7 @@ export function EventsProvider({ children }: { children: React.ReactNode }) {
   const [lastAcknowledgedId, setLastAcknowledgedId] = useState<number | null>(null);
   const retryDelayRef = useRef(1500);
   const unreadSeqRef = useRef(0);
+  const seenSseIdsRef = useRef<Set<string>>(new Set());
 
   const refreshUnreadAlerts = useCallback(async () => {
     if (status !== 'authenticated') return;
@@ -63,6 +64,7 @@ export function EventsProvider({ children }: { children: React.ReactNode }) {
       const res = await api.getAlerts({ limit: 15, unacknowledged: true });
       if (reqId !== unreadSeqRef.current) return;
       setServerUnreadTotal(res.total);
+      seenSseIdsRef.current = new Set(res.alerts.map((alert) => `alert-${alert.id}`));
       setNotifications(
         res.alerts.map((alert) => ({
           id: `alert-${alert.id}`,
@@ -82,6 +84,8 @@ export function EventsProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (status !== 'authenticated') {
       unreadSeqRef.current += 1;
+      retryDelayRef.current = 1500;
+      seenSseIdsRef.current.clear();
       setConnectionState('offline');
       setNotifications([]);
       setServerUnreadTotal(0);
@@ -147,12 +151,19 @@ export function EventsProvider({ children }: { children: React.ReactNode }) {
             acknowledged: 0,
           };
           setLastAlertEvent(payload);
+          const entryId = `alert-${payload.id}`;
+          if (!seenSseIdsRef.current.has(entryId)) {
+            seenSseIdsRef.current.add(entryId);
+            if (seenSseIdsRef.current.size > 200) {
+              const oldest = seenSseIdsRef.current.values().next().value;
+              if (oldest) seenSseIdsRef.current.delete(oldest);
+            }
+            setServerUnreadTotal((count) => count + 1);
+          }
           setNotifications((prev) => {
-            const entryId = `alert-${payload.id}`;
             if (prev.some((item) => item.id === entryId)) {
               return prev;
             }
-            setServerUnreadTotal((count) => count + 1);
             const next: NotificationEntry = {
               id: entryId,
               alertId: payload.id,

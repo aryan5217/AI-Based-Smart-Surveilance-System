@@ -211,6 +211,7 @@ class CameraWorker:
         zones: list[dict[str, Any]] | None = None,
     ) -> None:
         zones_changed = False
+        new_priv_ver = 0
         with self._state_lock:
             if isinstance(settings, dict):
                 merged = deepcopy(DEFAULT_CAMERA_SETTINGS)
@@ -221,13 +222,14 @@ class CameraWorker:
                 if next_zones != self._zones or not self._zones_loaded:
                     zones_changed = True
                     self._privacy_version += 1
+                new_priv_ver = self._privacy_version
                 self._zones = next_zones
                 self._zones_loaded = True
+            if zones_changed:
+                self.latest_jpeg = None
         if zones_changed:
-            # Flush any buffered pre-mask frames so stale unmasked pixels never leak
-            self.recorder.clear_prebuffer()
-            if self.recorder.is_recording():
-                self.recorder.close()
+            # Atomically advance recorder version, flush prebuffer, and close active clip
+            self.recorder.reset_for_privacy(new_priv_ver)
             self._clear_ai_state()
             with self._state_lock:
                 self.latest_jpeg = None
@@ -407,14 +409,20 @@ class CameraWorker:
                 self._stop_event.wait(0.05)
                 continue
             with self._ai_lock:
-                frame = self._ai_frame_in
+                queued = self._ai_frame_in
                 self._ai_frame_in = None
-            if frame is None:
+            if queued is None:
                 self._stop_event.wait(0.01)
                 continue
+            if isinstance(queued, tuple) and len(queued) == 2:
+                frame_priv_ver, frame = queued
+            else:
+                frame_priv_ver, frame = None, queued
 
             settings_snap, zones_snap, start_priv_ver, zones_ok = self._snapshot_config()
             if not zones_ok:
+                continue
+            if frame_priv_ver is not None and frame_priv_ver != start_priv_ver:
                 continue
             t0 = time.perf_counter()
             try:
@@ -435,14 +443,15 @@ class CameraWorker:
             with self._state_lock:
                 self.ai_fps = round(1.0 / elapsed, 2)
                 cur_priv_ver = self._privacy_version
-                cur_settings = deepcopy(self._settings)
+                cur_schedule = self._settings.get("monitoring_schedule")
 
             # Drop in-flight inference results if camera was disabled, schedule ended,
             # or privacy masks changed while YOLO was running.
             if (
                 not self._enabled_event.is_set()
                 or cur_priv_ver != start_priv_ver
-                or not is_schedule_active(cur_settings.get("monitoring_schedule"))
+                or (frame_priv_ver is not None and cur_priv_ver != frame_priv_ver)
+                or not is_schedule_active(cur_schedule)
             ):
                 continue
 
@@ -525,6 +534,16 @@ class CameraWorker:
                 except Exception as exc:
                     logger.error("Face recognition error on %s: %s", self.cam_name, exc)
                     faces = []
+                # Re-verify privacy version & schedule after face recognition before alerts/snaps
+                with self._state_lock:
+                    post_face_priv = self._privacy_version
+                    post_face_sched = self._settings.get("monitoring_schedule")
+                if (
+                    not self._enabled_event.is_set()
+                    or post_face_priv != start_priv_ver
+                    or not is_schedule_active(post_face_sched)
+                ):
+                    continue
                 for (_t, _r, _b, _l, name, _col, level) in faces:
                     if not self.cooldowns.allow(f"f_{name}_{level}_{self.cam_name}"):
                         continue
@@ -566,6 +585,10 @@ class CameraWorker:
                             alert_type="face",
                         )
 
+            with self._state_lock:
+                final_priv_ver = self._privacy_version
+            if final_priv_ver != start_priv_ver:
+                continue
             with self._ai_lock:
                 if self._enabled_event.is_set():
                     self._det_cache = dets
@@ -748,13 +771,15 @@ class CameraWorker:
                         backoff = min(backoff * 1.5, 15.0)
                         continue
 
-                    settings_snap, zones_snap, _priv_ver, zones_ok = self._snapshot_config()
+                    settings_snap, zones_snap, frame_priv_ver, zones_ok = self._snapshot_config()
                     if not zones_ok:
                         # Fail closed: never emit unmasked frames when zone DB read failed
                         try:
                             reloaded_zones = db.list_zones(camera_name=self.cam_name)
                             self.reload_config(zones=reloaded_zones)
-                            settings_snap, zones_snap, _priv_ver, zones_ok = self._snapshot_config()
+                            settings_snap, zones_snap, frame_priv_ver, zones_ok = (
+                                self._snapshot_config()
+                            )
                         except sqlite3.Error:
                             self.recorder.close()
                             with self._state_lock:
@@ -801,6 +826,11 @@ class CameraWorker:
                         check_motion=check_motion,
                         motion_sensitivity=float(settings_snap.get("motion_sensitivity", 0.5)),
                     )
+                    # Abort frame publication if privacy masks changed mid-frame
+                    with self._state_lock:
+                        if self._privacy_version != frame_priv_ver:
+                            continue
+
                     if motion and self.cooldowns.allow(f"m_{self.cam_name}"):
                         self._record_alert("motion", 100.0, "motion", "LOW", frame=frame)
 
@@ -813,7 +843,7 @@ class CameraWorker:
                     if due_ai:
                         with self._ai_lock:
                             if self._ai_frame_in is None:
-                                self._ai_frame_in = frame.copy()
+                                self._ai_frame_in = (frame_priv_ver, frame.copy())
                                 last_ai_submit = now
 
                     with self._ai_lock:
@@ -823,16 +853,22 @@ class CameraWorker:
                     if recording_active:
                         for det in dets:
                             if det.is_threat:
-                                self.recorder.start(frame, det.label)
+                                self.recorder.start(
+                                    frame, det.label, privacy_version=frame_priv_ver
+                                )
                         for (_t, _r, _b, _l, name, _col, level) in faces:
                             if name in ("UNKNOWN", "UNVERIFIED") or level in WATCHLIST_LEVELS:
-                                self.recorder.start(frame, "intruder")
+                                self.recorder.start(
+                                    frame, "intruder", privacy_version=frame_priv_ver
+                                )
 
                         if self.recorder.continuous:
-                            self.recorder.ensure_continuous(frame)
-                            self.recorder.write(frame)
+                            self.recorder.ensure_continuous(
+                                frame, privacy_version=frame_priv_ver
+                            )
+                            self.recorder.write(frame, privacy_version=frame_priv_ver)
                         elif self.recorder.record_on_detection:
-                            self.recorder.write(frame)
+                            self.recorder.write(frame, privacy_version=frame_priv_ver)
                     elif self.recorder.is_recording():
                         self.recorder.close()
 
@@ -849,7 +885,8 @@ class CameraWorker:
                     )
                     if enc_ok:
                         with self._state_lock:
-                            self.latest_jpeg = jpeg.tobytes()
+                            if self._privacy_version == frame_priv_ver:
+                                self.latest_jpeg = jpeg.tobytes()
                 except Exception as exc:
                     logger.exception("Capture loop error on %s: %s", self.cam_name, exc)
                     if cap is not None:
@@ -1094,7 +1131,33 @@ class CameraManager:
     def camera_statuses(self) -> list[dict[str, Any]]:
         with self._lock:
             workers = list(self._workers.values())
-        return [w.get_state() for w in workers]
+        live_by_name = {w.cam_name: w.get_state() for w in workers}
+        statuses = list(live_by_name.values())
+        # Merge DB-only rows (e.g., cameras whose encrypted RTSP credentials failed decryption)
+        # so admins can always inspect errors and update broken camera configs.
+        try:
+            for row in db.get_cameras():
+                name = str(row.get("name") or "")
+                if name and name not in live_by_name:
+                    statuses.append(
+                        {
+                            "name": name,
+                            "source": str(row.get("source") or ""),
+                            "type": str(row.get("camera_type") or "webcam"),
+                            "enabled": bool(row.get("enabled", False)),
+                            "status": str(row.get("status") or "offline"),
+                            "fps": 0.0,
+                            "ai_fps": 0.0,
+                            "recording": False,
+                            "reconnect_attempts": 0,
+                            "last_error": row.get("last_error"),
+                            "settings": row.get("settings") or {},
+                            "zone_count": 0,
+                        }
+                    )
+        except sqlite3.Error:
+            pass
+        return statuses
 
     def stop_all(self) -> None:
         with self._lifecycle_lock:

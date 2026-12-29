@@ -4,6 +4,7 @@ import { HardDrive, Play, RefreshCw, Trash2 } from 'lucide-react';
 import { api, footageMjpegUrl, footageVideoUrl } from '../api/client';
 import { MeterBar } from '../components/MeterBar';
 import { Modal } from '../components/Modal';
+import { useAuth } from '../context/AuthContext';
 import type { CameraItem, FootageItem, StorageUsage } from '../types/api';
 
 const PAGE_SIZE = 20;
@@ -11,6 +12,7 @@ const CLIP_POSTER =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 9'%3E%3Crect width='16' height='9' fill='%2316191e'/%3E%3C/svg%3E";
 
 export function RecordingsPage() {
+  const { isAdmin } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const search = searchParams.get('search') ?? '';
   const camera = searchParams.get('camera') ?? '';
@@ -32,6 +34,7 @@ export function RecordingsPage() {
   const mjpegImgRef = useRef<HTMLImageElement | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<FootageItem | null>(null);
+  const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const updateParam = (key: string, value: string) => {
@@ -121,13 +124,13 @@ export function RecordingsPage() {
   const handleDelete = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
-    setError(null);
+    setDeleteModalError(null);
     try {
       await api.deleteFootage(deleteTarget.id);
       setDeleteTarget(null);
       await loadFootage();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete recording');
+      setDeleteModalError(err instanceof Error ? err.message : 'Failed to delete recording');
     } finally {
       setDeleting(false);
     }
@@ -146,15 +149,17 @@ export function RecordingsPage() {
           </p>
         </div>
         <div className="page-header__actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={sweeping}
-            onClick={() => void handleRetentionSweep()}
-          >
-            <HardDrive size={15} strokeWidth={1.6} aria-hidden="true" />
-            {sweeping ? 'Running sweep' : 'Run retention sweep'}
-          </button>
+          {isAdmin ? (
+            <button
+              type="button"
+              className="btn"
+              disabled={sweeping}
+              onClick={() => void handleRetentionSweep()}
+            >
+              <HardDrive size={15} strokeWidth={1.6} aria-hidden="true" />
+              {sweeping ? 'Running sweep' : 'Run retention sweep'}
+            </button>
+          ) : null}
           <button type="button" className="btn" onClick={() => void loadFootage()}>
             <RefreshCw size={15} strokeWidth={1.6} aria-hidden="true" />
             Refresh
@@ -293,15 +298,20 @@ export function RecordingsPage() {
                           <Play size={14} strokeWidth={1.6} aria-hidden="true" />
                           Play
                         </button>
-                        <button
-                          type="button"
-                          className="btn btn--sm btn--danger"
-                          onClick={() => setDeleteTarget(clip)}
-                          aria-label={`Delete recording ${clip.filename}`}
-                        >
-                          <Trash2 size={14} strokeWidth={1.6} aria-hidden="true" />
-                          Delete
-                        </button>
+                        {isAdmin ? (
+                          <button
+                            type="button"
+                            className="btn btn--sm btn--danger"
+                            onClick={() => {
+                              setDeleteModalError(null);
+                              setDeleteTarget(clip);
+                            }}
+                            aria-label={`Delete recording ${clip.filename}`}
+                          >
+                            <Trash2 size={14} strokeWidth={1.6} aria-hidden="true" />
+                            Delete
+                          </button>
+                        ) : null}
                       </div>
                     </td>
                   </tr>
@@ -407,10 +417,20 @@ export function RecordingsPage() {
         isOpen={Boolean(deleteTarget)}
         title="Delete recording"
         size="sm"
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          setDeleteModalError(null);
+          setDeleteTarget(null);
+        }}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setDeleteTarget(null)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setDeleteModalError(null);
+                setDeleteTarget(null);
+              }}
+            >
               Cancel
             </button>
             <button
@@ -424,9 +444,16 @@ export function RecordingsPage() {
           </>
         }
       >
-        <p>
-          Permanently remove <strong className="mono">{deleteTarget?.filename}</strong> from disk and the footage index?
-        </p>
+        <div className="meter-list">
+          {deleteModalError ? (
+            <div className="notice-banner notice-banner--danger" role="alert">
+              <span>{deleteModalError}</span>
+            </div>
+          ) : null}
+          <p>
+            Permanently remove <strong className="mono">{deleteTarget?.filename}</strong> from disk and the footage index?
+          </p>
+        </div>
       </Modal>
     </>
   );

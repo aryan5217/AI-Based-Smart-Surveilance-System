@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { Component, useEffect } from 'react';
+import type { ErrorInfo, ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Layout } from './components/Layout';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -87,13 +88,58 @@ function AppRoutes() {
   );
 }
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : 'Unexpected interface error.',
+    };
+  }
+
+  componentDidCatch(_error: unknown, _info: ErrorInfo) {
+    // Error captured by boundary fallback UI
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <main className="login-shell" aria-label="Application recovery">
+          <div className="login-panel">
+            <div className="notice-banner notice-banner--danger" role="alert">
+              <span>Sentinel AI encountered an unexpected rendering error.</span>
+            </div>
+            <p className="panel__meta">{this.state.message}</p>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => window.location.reload()}
+            >
+              Reload console
+            </button>
+          </div>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
         <EventsProvider>
           <BrowserRouter>
-            <AppRoutes />
+            <AppErrorBoundary>
+              <AppRoutes />
+            </AppErrorBoundary>
           </BrowserRouter>
         </EventsProvider>
       </AuthProvider>
