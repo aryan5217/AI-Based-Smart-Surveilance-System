@@ -7,6 +7,8 @@ name = "sentinel-ai"
 version = "0.2.0"
 description = "Sentinel AI — Local-first AI-powered smart surveillance management system"
 readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Aryan Singh"}]
 requires-python = ">=3.11"
 dependencies = [
     "flask>=3.0.0,<4.0.0",

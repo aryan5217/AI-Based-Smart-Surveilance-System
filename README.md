@@ -254,11 +254,12 @@ Pop-Location
 - **Localhost / Trusted-LAN Scope:** Sentinel AI is designed for localhost (`127.0.0.1`) or trusted-LAN use behind a properly configured TLS reverse proxy. Non-loopback bindings (`ALLOW_NON_LOCAL_BIND=true`) require HTTPS (`SESSION_COOKIE_SECURE=true`) unless `ALLOW_INSECURE_NON_LOCAL_HTTP=true` is explicitly set. Do **not** expose raw HTTP to the public internet.
 - **Host Compromise Boundary:** Encryption at rest protects RTSP credentials in SQLite files and offline backups, but cannot protect credentials against an attacker with full code execution on the running host.
 - **Upstream Advisory Disclosure:** `pillow 13.0.0` carries `CVE-2026-137940` (`ImageMath` mode-`I` TIFF; upgrade when `13.1.0` is published on PyPI). Sentinel AI never imports `PIL.ImageMath` and rejects TIFF uploads.
-- **AI Model & Third-Party Licensing:** `ultralytics` and `yolov8s.pt` are licensed under **GNU AGPL-3.0** by Ultralytics. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for verified upstream licenses and required attribution notices (including SIL OFL-1.1 for IBM Plex and ISC for Lucide).
+- **AI Model & Third-Party Licensing:** Sentinel AI (`Copyright (C) 2026 Aryan Singh`) is released under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [`LICENSE`](LICENSE) — in alignment with `ultralytics` and `yolov8s.pt` (including historical commit `c5c3513`). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for verified upstream licenses and verbatim attribution notices (including SIL OFL-1.1 for IBM Plex and ISC for Lucide).
 
 ### Detailed Documentation
+- [License (GNU AGPL-3.0)](LICENSE)
+- [Third-Party Licenses & Attribution Notices](THIRD_PARTY_NOTICES.md)
 - [System Architecture, API & Database Schema](docs/ARCHITECTURE.md)
 - [Security Architecture, Encryption Keys, Backups, Privacy & Licensing](docs/SECURITY_AND_PRIVACY.md)
-- [Third-Party Licenses & Attribution Notices](THIRD_PARTY_NOTICES.md)
 - [Hardware Testing Checklist, Demo Guide, Troubleshooting & Roadmap](docs/OPERATIONS_AND_DEMO.md)
 - [Modernization Roadmap & Checkpoint Log](docs/ROADMAP.md)

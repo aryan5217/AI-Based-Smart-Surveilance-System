@@ -78,11 +78,11 @@ icacls .\data\.secret_key /inheritance:r /grant:r "$($env:USERDOMAIN)\$($env:USE
 
 ## 5. Dependency & AI Model Licensing Audit
 
-See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full upstream attribution notices. Key licenses verified against installed package metadata:
+Sentinel AI (`Copyright (C) 2026 Aryan Singh`) is licensed under **GNU AGPL-3.0** ([`LICENSE`](../LICENSE)). See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full upstream attribution notices. Key licenses verified against installed package metadata:
 
 | Component | Version | License | Redistribution Notes |
 | --- | --- | --- | --- |
-| `ultralytics` & `yolov8s.pt` | `8.4.265` | **AGPL-3.0** | Strong copyleft; public network/source redistribution requires AGPL-3.0 compliance or an Ultralytics Enterprise license. (`yolov8s.pt` is untracked from Git `HEAD` and downloaded locally; verify via `YOLO_MODEL_SHA256`.) |
+| `ultralytics` & `yolov8s.pt` | `8.4.265` | **AGPL-3.0** | Compliant under Sentinel AI's top-level AGPL-3.0 [`LICENSE`](../LICENSE) and attribution notices (including historical `yolov8s.pt` in `c5c3513`; untracked from Git `HEAD` and verified locally via `YOLO_MODEL_SHA256`). |
 | `flask`, `python-dotenv`, `psutil`, `numpy` | Core | BSD-3-Clause | Permissive |
 | `opencv-python`, `torch`, `cryptography` | Core | Apache-2.0 / BSD | Permissive |
 | `flask-cors`, `Pillow`, React 19, Vite 6, TS 5.8 | Core | MIT / MIT-CMU | Permissive |
