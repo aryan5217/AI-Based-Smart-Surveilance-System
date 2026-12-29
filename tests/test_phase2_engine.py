@@ -614,3 +614,85 @@ def test_face_recognize_threat_pipeline_overlays_and_health_telemetry(
     assert health["engine"]["status"] == "online"
     assert health["models"]["primary_loaded"] is True
     bus.close_all()
+
+
+@pytest.mark.unit
+def test_launcher_run_and_retention_scheduler_lifecycle(reloaded_modules, monkeypatch):
+    import sentinel.launcher as launcher_mod
+    from sentinel.storage import RetentionScheduler
+    import waitress.server as waitress_server
+
+    closed = {"flag": False}
+
+    class FakeServer:
+        def run(self):
+            time.sleep(0.05)
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr(waitress_server, "create_server", lambda *a, **kw: FakeServer())
+    assert launcher_mod.main(["--no-ai"]) == 0
+    assert closed["flag"] is True
+
+    sched = RetentionScheduler(get_active_files=lambda: (), interval_sec=5)
+    sched.start()
+    sched.stop()
+
+
+@pytest.mark.unit
+def test_camera_worker_ai_loop_records_threat_and_face_alerts(reloaded_modules, monkeypatch):
+    from sentinel.camera import CameraWorker, CooldownTracker
+    from sentinel.detector import Detection
+    from sentinel.events import EventBus
+    from sentinel.notifier import NotificationWorker
+
+    cfg = reloaded_modules["config"]
+    db = reloaded_modules["db"]
+    monkeypatch.setattr(cfg, "BIOMETRICS_ENABLED", True)
+    monkeypatch.setattr(cfg, "FACE_RECOGNITION_INTERVAL", 1)
+
+    class FakeModelMgr:
+        def detect(self, frame):
+            return [
+                Detection(10, 10, 80, 80, "knife", 0.93, (0, 0, 255), True, "CRITICAL"),
+            ]
+
+    class FakeFaceReg:
+        def recognize(self, frame):
+            return [(5, 50, 50, 5, "UNKNOWN", (0, 0, 255), "unknown")]
+
+    bus = EventBus()
+    sub_id, q = bus.subscribe()
+    notifier = NotificationWorker(max_queue_size=16)
+    worker = CameraWorker(
+        {"id": 0, "name": "CAM-AI-UNIT", "type": "webcam", "enabled": True},
+        model_manager=FakeModelMgr(),
+        face_registry=FakeFaceReg(),
+        notifier=notifier,
+        cooldowns=CooldownTracker(default_secs=60),
+        bus=bus,
+    )
+    # Submit one frame to _ai_loop directly
+    with worker._ai_lock:
+        worker._ai_frame_in = np.full((120, 160, 3), 64, dtype=np.uint8)
+
+    import threading
+
+    ai_t = threading.Thread(target=worker._ai_loop, daemon=True)
+    ai_t.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and q.qsize() < 2:
+            time.sleep(0.02)
+    finally:
+        worker._stop_event.set()
+        ai_t.join(timeout=2.0)
+
+    alerts = db.get_alerts(limit=10)
+    labels = {a["label"] for a in alerts}
+    assert "knife" in labels
+    assert "intruder" in labels
+    assert q.qsize() >= 2
+    bus.unsubscribe(sub_id)
+    bus.close_all()

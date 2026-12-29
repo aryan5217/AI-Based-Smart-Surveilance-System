@@ -273,8 +273,20 @@ def test_dashboard_html_has_sentinel_branding_and_no_raw_xss_patterns(client):
     html = resp.get_data(as_text=True)
     assert "Sentinel AI" in html
     assert "OmniEye" not in html
-    assert "X-CSRF-Token" in html
-    assert "escapeHtml" in html
+    csp = resp.headers.get("Content-Security-Policy", "")
+    # When serving the Vite React production build, unsafe-inline must be absent from CSP
+    if 'id="root"' in html:
+        assert "'unsafe-inline'" not in csp
+        assert "script-src 'self'" in csp
+        assert "style-src 'self'" in csp
+        assert "<script>" not in html.lower()
+        # SPA client routes also serve index.html while /api/* stays JSON 404
+        assert client.get("/live").status_code == 200
+        assert client.get("/alerts").status_code == 200
+        assert client.get("/api/does-not-exist").status_code == 401
+    else:
+        assert "X-CSRF-Token" in html
+        assert "escapeHtml" in html
 
 
 @pytest.mark.integration

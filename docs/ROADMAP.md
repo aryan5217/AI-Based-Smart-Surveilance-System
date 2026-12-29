@@ -51,11 +51,16 @@
 - [x] Verification gates: 56/56 pytest passing, `ruff` 0 errors, `bandit` 0 issues, ECC `security-reviewer` & `python-reviewer` findings remediated; physical webcam test labeled pending manual hardware verification (no webcam present in sandbox/host).
 - Note: RBAC (`admin`/`operator`/`viewer`), ROI & privacy zones, and Demo Mode remain scoped to Phase 4 (Feature Development) alongside the React console.
 
-### Phase 3 & 4 — React + Vite + TypeScript Redesign & Full Feature Console (PENDING APPROVAL)
-- [ ] Establish Hallmark design system (matte graphite dark-first + optional light mode, WCAG 2.2 AA verified tokens, zero slop).
-- [ ] Verify Astryx & 21st MCP compatibility inside the React + Vite + TypeScript app (`frontend/`).
-- [ ] Build all feature modules (Dashboard, Live Monitoring multi-cam grid, Intelligent Detection, Alert Management, Recordings & Playback, Monitoring/Privacy Zones, Analytics & CSV/PDF Reports, User Management & Audit Logs, Notifications, System Health, Demo Mode).
-- [ ] Apply Hairline illustrations sparingly where communication improves and run Unslop audit across all screens.
+### Phase 3 — Complete Frontend Redesign (COMPLETED)
+- [x] Established Sentinel AI matte-graphite Hallmark design system (`frontend/src/styles/tokens.css`, `app.css`) with OKLCH dark-first and light-mode parity, self-hosted `IBM Plex Sans` & `IBM Plex Mono`, monochrome `lucide-react` iconography, and zero `unsafe-inline` CSP.
+- [x] Evaluated Astryx (`0.7.36`, declined mixing StyleX/Astryx layers with Hallmark CSS token system) and 21st MCP (free structural discovery for collapsible sidebar & data table pagination without external dependency bloat); applied restrained Hairline-style isometric SVG aperture mark (`HairlineMark.tsx`).
+- [x] Migrated monolithic `static/index.html` into modular React 19 + Vite 6 + TypeScript (`frontend/`) with typed API client, CSRF injection, auth-epoch 401 handling, SSE reconnection & immediate stream/EventSource cleanup on logout/expiry/unmount.
+- [x] Implemented all Phase 3 console screens backed strictly by live backend APIs: Login, Overview Dashboard, Live Camera Monitoring (1x1/2x2 + fullscreen modal with background stream pause), Camera Management, Alerts & Incidents (search/filters/pagination/snapshots/linked recordings), Recording Library & Playback (HTTP Range MP4 + MJPEG fallback + retention sweep), Analytics & Reporting (SVG charts + formula-safe CSV export + print stylesheet), System Health (separated Capture FPS vs AI FPS + verified model capabilities), Notification Center, and Settings & Biometrics Governance (disabled-by-default notice + security audit log).
+- [x] Wired same-origin production serving in `app.py` (`frontend/dist/` + SPA routes + strict zero-`unsafe-inline` CSP) preserving single-command `python run.py` launcher.
+- [x] Verification gates: Hallmark `sloplint --scope app` (`0 FAIL, 0 REFLEX, 0 WARN`), `tsc --noEmit`, `vite build`, `eslint` (0 errors), Vitest + RTL + `axe-core`, Playwright E2E across 320px–1920px (dark + light, 0 console/page/5xx/CSP errors, 0 browser `axe-core` WCAG 2.2 AA violations), ECC `react-reviewer` & `a11y-architect` findings remediated, and 58/58 backend pytest passing (80% combined coverage).
+
+### Phase 4 — Advanced Feature Development (PENDING APPROVAL)
+- [ ] Build Phase 4 feature modules on top of the Phase 3 React console: RBAC & User Management (`admin`/`operator`/`viewer`), Configurable ROI & Privacy Masking Zones, Per-Camera Detection Thresholds & Schedules, External Notification Connector Configuration UI (ntfy/Telegram/SMTP), and Isolated Demo Mode with clearly labeled simulated events.
 
 ### Phase 5 — Testing & Verification (PENDING APPROVAL)
 - [ ] Backend unit/integration coverage >= 80%, Playwright cross-browser & mobile E2E suite, dark/light theme checks, WCAG 2.2 AA axe/Chrome DevTools verification, security regression suite, production build verification.

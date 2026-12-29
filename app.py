@@ -428,7 +428,15 @@ def create_app(
     db.init_db()
     db.sync_configured_cameras(config.CAMERAS)
 
-    flask_app = Flask(__name__, static_folder=os.path.join(config.BASE_DIR, "static"))
+    frontend_dist = os.path.join(config.BASE_DIR, "frontend", "dist")
+    legacy_static = os.path.join(config.BASE_DIR, "static")
+
+    def _ui_root() -> tuple[str, bool]:
+        if os.path.isfile(os.path.join(frontend_dist, "index.html")):
+            return frontend_dist, True
+        return legacy_static, False
+
+    flask_app = Flask(__name__, static_folder=legacy_static)
     flask_app.secret_key = config.SECRET_KEY
     flask_app.permanent_session_lifetime = timedelta(minutes=config.SESSION_LIFETIME_MINUTES)
     flask_app.config.update(
@@ -466,6 +474,8 @@ def create_app(
 
         public_endpoints = {
             "index",
+            "spa_route",
+            "frontend_assets",
             "health",
             "client_config",
             "auth_status",
@@ -473,7 +483,11 @@ def create_app(
             "receive_alert",
             "static",
         }
-        if request.endpoint in public_endpoints or request.path.startswith("/static/"):
+        if (
+            request.endpoint in public_endpoints
+            or request.path.startswith("/static/")
+            or request.path.startswith("/assets/")
+        ):
             return None
 
         if not _is_authenticated():
@@ -501,9 +515,22 @@ def create_app(
             resp.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
-        resp.headers.setdefault(
-            "Content-Security-Policy",
-            (
+        _, using_spa_build = _ui_root()
+        if using_spa_build:
+            csp_policy = (
+                "default-src 'self'; "
+                "img-src 'self' data: blob:; "
+                "media-src 'self' blob:; "
+                "style-src 'self'; "
+                "font-src 'self'; "
+                "script-src 'self'; "
+                "connect-src 'self'; "
+                "frame-ancestors 'none'; "
+                "object-src 'none'; "
+                "base-uri 'self'"
+            )
+        else:
+            csp_policy = (
                 "default-src 'self'; "
                 "img-src 'self' data: blob:; "
                 "media-src 'self' blob:; "
@@ -514,8 +541,8 @@ def create_app(
                 "frame-ancestors 'none'; "
                 "object-src 'none'; "
                 "base-uri 'self'"
-            ),
-        )
+            )
+        resp.headers.setdefault("Content-Security-Policy", csp_policy)
         if (
             request.path.startswith("/api/")
             or request.path.startswith("/footage/")
@@ -553,10 +580,36 @@ def create_app(
         logger.exception("Unhandled internal server error on %s", request.path)
         return jsonify({"error": "Internal server error"}), 500
 
-    # ── DASHBOARD ────────────────────────────────────────────
+    # ── DASHBOARD & SPA ROUTES ───────────────────────────────
     @flask_app.route("/")
     def index():
-        return send_from_directory(flask_app.static_folder, "index.html")
+        ui_dir, _ = _ui_root()
+        resp = send_from_directory(ui_dir, "index.html")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @flask_app.route("/assets/<path:filename>")
+    def frontend_assets(filename: str):
+        assets_dir = os.path.join(frontend_dist, "assets")
+        if not os.path.isdir(assets_dir):
+            abort(404)
+        resp = send_from_directory(assets_dir, filename)
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
+
+    @flask_app.route("/live")
+    @flask_app.route("/cameras")
+    @flask_app.route("/alerts")
+    @flask_app.route("/recordings")
+    @flask_app.route("/analytics")
+    @flask_app.route("/health")
+    @flask_app.route("/settings")
+    @flask_app.route("/login")
+    def spa_route():
+        ui_dir, _ = _ui_root()
+        resp = send_from_directory(ui_dir, "index.html")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @flask_app.route("/api/health", methods=["GET"])
     def health():
