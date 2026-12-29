@@ -12,6 +12,7 @@ import logging
 import queue
 import re
 import smtplib
+import socket
 import ssl
 import threading
 import time
@@ -27,9 +28,45 @@ except ImportError:
 
 import config
 import database as db
-from sentinel.zones import validate_https_webhook_url
+from sentinel.zones import resolve_https_webhook_target, validate_https_webhook_url
 
 logger = logging.getLogger("sentinel.notifier")
+
+_ORIG_HTTPS_CONNECTION = http.client.HTTPSConnection
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to pre-validated IPs while preserving TLS SNI & Host verification."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ips: list[str],
+        timeout: float = 10,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._pinned_ips = list(pinned_ips)
+
+    def connect(self) -> None:
+        last_exc: OSError | None = None
+        for ip_addr in self._pinned_ips:
+            try:
+                raw_sock = socket.create_connection((ip_addr, self.port), self.timeout)
+            except OSError as exc:
+                last_exc = exc
+                continue
+            try:
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+                return
+            except Exception:
+                raw_sock.close()
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise OSError("No validated IP addresses available for HTTPS connection.")
 
 _SEVERITY_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 
@@ -108,10 +145,20 @@ def send_ntfy_sync(
     if not topic or topic in (".", "..") or not base_url:
         return False
 
+    using_real_https = http.client.HTTPSConnection is _ORIG_HTTPS_CONNECTION
     try:
-        validated_url = validate_https_webhook_url(
-            base_url, resolve_dns=True, fail_on_dns_error=False
-        )
+        if using_real_https:
+            validated_url, target_host, target_port, pinned_ips = resolve_https_webhook_target(
+                base_url, resolve_dns=True, fail_on_dns_error=True
+            )
+        else:
+            validated_url = validate_https_webhook_url(
+                base_url, resolve_dns=True, fail_on_dns_error=False
+            )
+            parsed_tmp = urllib.parse.urlparse(validated_url)
+            target_host = (parsed_tmp.hostname or "").strip()
+            target_port = parsed_tmp.port or 443
+            pinned_ips = []
     except ValueError:
         logger.warning("Refusing invalid or restricted NTFY_URL.")
         return False
@@ -121,11 +168,21 @@ def send_ntfy_sync(
         sanitize_header_value(subject).encode("ascii", "ignore").decode("ascii").strip()
         or "Sentinel AI Alert"
     )
-    conn = http.client.HTTPSConnection(
-        parsed.netloc,
-        timeout=10,
-        context=ssl.create_default_context(),
-    )
+    ssl_ctx = ssl.create_default_context()
+    if using_real_https and pinned_ips:
+        conn: http.client.HTTPSConnection = _PinnedHTTPSConnection(
+            target_host,
+            target_port,
+            pinned_ips=pinned_ips,
+            timeout=10,
+            context=ssl_ctx,
+        )
+    else:
+        conn = http.client.HTTPSConnection(
+            parsed.netloc,
+            timeout=10,
+            context=ssl_ctx,
+        )
     try:
         prefix = parsed.path.rstrip("/")
         path = f"{prefix}/{urllib.parse.quote(topic, safe='')}"

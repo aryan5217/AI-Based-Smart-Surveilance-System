@@ -290,10 +290,23 @@ def classify_detection_category(label: str) -> str:
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_EXACT_IPS = frozenset(
+    {
+        ipaddress.ip_address("fd00:ec2::254"),  # AWS IPv6 IMDS
+    }
+)
+_OBFUSCATED_IPV4_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)){0,3}$",
+    re.IGNORECASE,
+)
 
 
 def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Block loopback, link-local/cloud-metadata, CGNAT metadata, reserved, and multicast."""
+    """Block loopback, metadata, CGNAT, reserved, 6to4/Teredo, scope-ID, and multicast IPs."""
+    if getattr(ip_obj, "scope_id", None):
+        return True
+    if ip_obj in _BLOCKED_EXACT_IPS:
+        return True
     if (
         ip_obj.is_loopback
         or ip_obj.is_link_local
@@ -304,18 +317,83 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
         return True
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
         return True
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return _is_disallowed_ip(ip_obj.ipv4_mapped)
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_disallowed_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_disallowed_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            if _is_disallowed_ip(server_ip) or _is_disallowed_ip(client_ip):
+                return True
     return False
 
 
-def validate_https_webhook_url(
+def _parse_ip_or_reject_obfuscated(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse canonical IPv4/IPv6 literal or reject zone IDs and obfuscated IPv4 forms."""
+    if "%" in host:
+        raise ValueError("IPv6 zone/scope identifiers are not allowed.")
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        if _OBFUSCATED_IPV4_RE.fullmatch(host):
+            raise ValueError("Non-canonical or obfuscated IP literals are not allowed.") from None
+        return None
+
+
+def pin_rtsp_url_to_ip(raw_url: str, pinned_ip: str | None) -> str:
+    """Rewrite plain rtsp:// hostname to its pre-validated IP to close FFmpeg DNS-rebinding TOCTOU.
+
+    Leaves rtsps:// unchanged so TLS SNI and hostname certificate verification continue to work.
+    """
+    if not pinned_ip or "://" not in raw_url:
+        return raw_url
+    scheme_sep = raw_url.index("://")
+    scheme = raw_url[:scheme_sep].lower()
+    if scheme != "rtsp":
+        return raw_url
+    rest = raw_url[scheme_sep + 3 :]
+    slash_idx = rest.find("/")
+    authority = rest if slash_idx == -1 else rest[:slash_idx]
+    suffix = "" if slash_idx == -1 else rest[slash_idx:]
+    userinfo = ""
+    hostport = authority
+    if "@" in authority:
+        userinfo, hostport = authority.rsplit("@", 1)
+        userinfo = f"{userinfo}@"
+    port_part = ""
+    if hostport.startswith("["):
+        end_bracket = hostport.find("]")
+        if end_bracket != -1:
+            port_part = hostport[end_bracket + 1 :]
+    elif ":" in hostport:
+        _, port_num = hostport.rsplit(":", 1)
+        port_part = f":{port_num}"
+    formatted_ip = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    return f"{raw_url[:scheme_sep]}://{userinfo}{formatted_ip}{port_part}{suffix}"
+
+
+def _validated_port(parsed: urllib.parse.ParseResult, default_port: int, label: str) -> int:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} port must be between 1 and 65535.") from exc
+    if port is None:
+        return default_port
+    if not (1 <= port <= 65535):
+        raise ValueError(f"{label} port must be between 1 and 65535.")
+    return int(port)
+
+
+def resolve_https_webhook_target(
     url: str,
     *,
     resolve_dns: bool = True,
-    fail_on_dns_error: bool = False,
-) -> str:
-    """Validate an HTTPS outbound notification URL and block loopback/metadata/internal SSRF."""
+    fail_on_dns_error: bool = True,
+) -> tuple[str, str, int, list[str]]:
+    """Validate an HTTPS outbound notification URL and return (url, host, port, pinned_ips)."""
     raw = str(url or "").strip()
     if not raw or any(ord(ch) < 32 or ch == " " for ch in raw):
         raise ValueError("Webhook URL contains invalid characters.")
@@ -330,41 +408,57 @@ def validate_https_webhook_url(
         or "@" in (parsed.path or "")
     ):
         raise ValueError("Webhook URL must be a clean https:// URL without embedded credentials.")
+    port = _validated_port(parsed, 443, "Webhook")
     host = parsed.hostname.strip().lower().rstrip(".")
     if host in ("localhost", "localhost.localdomain", "metadata.google.internal"):
         raise ValueError("Webhook destination host is not allowed.")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
+    ip_obj = _parse_ip_or_reject_obfuscated(host)
+    pinned_ips: list[str] = []
     if ip_obj is not None:
         if _is_disallowed_ip(ip_obj) or ip_obj.is_private:
             raise ValueError("Webhook destination IP is restricted.")
+        pinned_ips = [str(ip_obj)]
     elif resolve_dns:
         try:
-            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
             for _fam, _type, _proto, _canon, sockaddr in infos:
                 resolved_ip = ipaddress.ip_address(sockaddr[0])
                 if _is_disallowed_ip(resolved_ip) or resolved_ip.is_private:
                     raise ValueError("Webhook hostname resolves to a restricted address.")
+                ip_str = str(resolved_ip)
+                if ip_str not in pinned_ips:
+                    pinned_ips.append(ip_str)
+            if not pinned_ips and fail_on_dns_error:
+                raise ValueError("Webhook hostname could not be resolved.")
         except socket.gaierror as exc:
             if fail_on_dns_error:
                 raise ValueError("Webhook hostname could not be resolved.") from exc
-    return raw
+    return raw, host, port, pinned_ips
 
 
-def validate_camera_source(
+def validate_https_webhook_url(
+    url: str,
+    *,
+    resolve_dns: bool = True,
+    fail_on_dns_error: bool = False,
+) -> str:
+    """Validate an HTTPS outbound notification URL and block loopback/metadata/internal SSRF."""
+    validated, _host, _port, _pinned = resolve_https_webhook_target(
+        url,
+        resolve_dns=resolve_dns,
+        fail_on_dns_error=fail_on_dns_error,
+    )
+    return validated
+
+
+def resolve_camera_target(
     source: Any,
     camera_type: str = "webcam",
     *,
     resolve_dns: bool = True,
     fail_on_dns_error: bool = False,
-) -> tuple[int | str, str]:
-    """
-    Validate a USB webcam index (0..15) or RTSP/RTSPS URL while preventing SSRF
-    and local file access (blocks file://, http://, metadata IPs, loopback).
-    Returns (validated_source, normalized_type).
-    """
+) -> tuple[int | str, str, list[str]]:
+    """Validate camera source and return (validated_source, normalized_type, pinned_ips)."""
     norm_type = str(camera_type or "webcam").strip().lower()
     if norm_type not in ("webcam", "rtsp"):
         raise ValueError("Camera type must be 'webcam' or 'rtsp'.")
@@ -380,7 +474,7 @@ def validate_camera_source(
             raise ValueError("Webcam source must be a device index between 0 and 15.") from exc
         if idx < 0 or idx > 15:
             raise ValueError("Webcam device index must be between 0 and 15.")
-        return idx, "webcam"
+        return idx, "webcam", []
 
     # RTSP / RTSPS validation
     if any(ord(ch) < 32 or ch == " " for ch in raw):
@@ -405,31 +499,55 @@ def validate_camera_source(
     if host in ("localhost", "localhost.localdomain", "metadata.google.internal"):
         raise ValueError("RTSP destination host is not allowed.")
 
-    if parsed.port is not None and not (1 <= parsed.port <= 65535):
-        raise ValueError("RTSP port must be between 1 and 65535.")
+    default_port = 322 if parsed.scheme.lower() == "rtsps" else 554
+    port = _validated_port(parsed, default_port, "RTSP")
 
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-
+    ip_obj = _parse_ip_or_reject_obfuscated(host)
+    pinned_ips: list[str] = []
     if ip_obj is not None:
         if _is_disallowed_ip(ip_obj):
             raise ValueError(
                 "RTSP destination IP is restricted (loopback, link-local, or multicast)."
             )
+        pinned_ips = [str(ip_obj)]
     elif resolve_dns:
         try:
-            infos = socket.getaddrinfo(host, parsed.port or 554, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
             for _fam, _type, _proto, _canon, sockaddr in infos:
                 resolved_ip = ipaddress.ip_address(sockaddr[0])
                 if _is_disallowed_ip(resolved_ip):
                     raise ValueError("RTSP hostname resolves to a restricted address.")
+                ip_str = str(resolved_ip)
+                if ip_str not in pinned_ips:
+                    pinned_ips.append(ip_str)
+            if not pinned_ips and fail_on_dns_error:
+                raise ValueError("RTSP hostname could not be resolved.")
         except socket.gaierror as exc:
             if fail_on_dns_error:
                 raise ValueError("RTSP hostname could not be resolved.") from exc
 
-    return raw, "rtsp"
+    return raw, "rtsp", pinned_ips
+
+
+def validate_camera_source(
+    source: Any,
+    camera_type: str = "webcam",
+    *,
+    resolve_dns: bool = True,
+    fail_on_dns_error: bool = False,
+) -> tuple[int | str, str]:
+    """
+    Validate a USB webcam index (0..15) or RTSP/RTSPS URL while preventing SSRF
+    and local file access (blocks file://, http://, metadata IPs, loopback).
+    Returns (validated_source, normalized_type).
+    """
+    validated, norm_type, _pinned = resolve_camera_target(
+        source,
+        camera_type,
+        resolve_dns=resolve_dns,
+        fail_on_dns_error=fail_on_dns_error,
+    )
+    return validated, norm_type
 
 
 def _validate_schedule(raw: Any, fallback: dict[str, Any]) -> dict[str, Any]:
@@ -563,7 +681,7 @@ def test_camera_connection(
     Never echoes raw RTSP credentials in messages.
     """
     norm_kind = str(camera_type or "webcam").strip().lower()
-    validated_source, norm_type = validate_camera_source(
+    validated_source, norm_type, pinned_ips = resolve_camera_target(
         source,
         norm_kind,
         resolve_dns=(norm_kind == "rtsp"),
@@ -572,16 +690,26 @@ def test_camera_connection(
     safe_source = config.redact_camera_source(validated_source)
     bounded_timeout = max(0.5, min(float(timeout_sec), 6.0))
     started = time.perf_counter()
+    capture_target: int | str = validated_source
 
-    # Fast bounded TCP reachability pre-check for RTSP so hung hosts never pin _PROBE_SEMAPHORE
+    # Fast bounded TCP reachability pre-check iterating all validated IPs (dual-stack safe)
     if norm_type == "rtsp":
         parsed = urllib.parse.urlparse(str(validated_source))
         port = parsed.port or (322 if parsed.scheme.lower() == "rtsps" else 554)
-        host = (parsed.hostname or "").strip()
-        try:
-            with socket.create_connection((host, port), timeout=min(bounded_timeout, 2.5)):
-                pass
-        except OSError:
+        candidates = pinned_ips or [(parsed.hostname or "").strip()]
+        reachable_ip: str | None = None
+        for candidate_ip in candidates:
+            if not candidate_ip:
+                continue
+            try:
+                with socket.create_connection(
+                    (candidate_ip, port), timeout=min(bounded_timeout, 2.5)
+                ):
+                    reachable_ip = candidate_ip
+                    break
+            except OSError:
+                continue
+        if reachable_ip is None:
             return {
                 "reachable": False,
                 "source": safe_source,
@@ -591,6 +719,7 @@ def test_camera_connection(
                 "latency_ms": int(round((time.perf_counter() - started) * 1000)),
                 "message": "Unable to reach RTSP host/port within timeout.",
             }
+        capture_target = pin_rtsp_url_to_ip(str(validated_source), reachable_ip)
 
     if not _PROBE_SEMAPHORE.acquire(blocking=False):
         return {
@@ -624,14 +753,14 @@ def test_camera_connection(
             if norm_type == "rtsp" and open_to is not None and read_to is not None:
                 try:
                     cap = cv2.VideoCapture(
-                        validated_source,
+                        capture_target,
                         cv2.CAP_FFMPEG,
                         [open_to, ms, read_to, ms],
                     )
                 except TypeError:
-                    cap = cv2.VideoCapture(validated_source)
+                    cap = cv2.VideoCapture(capture_target)
             else:
-                cap = cv2.VideoCapture(validated_source)
+                cap = cv2.VideoCapture(capture_target)
             if open_to is not None:
                 cap.set(open_to, ms)
             if read_to is not None:

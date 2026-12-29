@@ -313,6 +313,24 @@ class CameraWorker:
         sources = list(dict.fromkeys(sources))
 
         for src in sources:
+            open_src: Any = src
+            if isinstance(src, str):
+                try:
+                    from sentinel.zones import pin_rtsp_url_to_ip, resolve_camera_target
+
+                    validated_url, _ctype, pinned_ips = resolve_camera_target(
+                        src, "rtsp", resolve_dns=True, fail_on_dns_error=True
+                    )
+                    open_src = pin_rtsp_url_to_ip(
+                        str(validated_url), pinned_ips[0] if pinned_ips else None
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "[%s] Blocked RTSP open/reconnect after SSRF validation: %s",
+                        self.cam_name,
+                        exc,
+                    )
+                    return None
             for backend in backends:
                 api = (
                     getattr(cv2, f"CAP_{backend}", cv2.CAP_ANY)
@@ -320,9 +338,9 @@ class CameraWorker:
                     else cv2.CAP_ANY
                 )
                 cap = (
-                    cv2.VideoCapture(src, api)
-                    if (isinstance(src, int) and api != cv2.CAP_ANY)
-                    else cv2.VideoCapture(src)
+                    cv2.VideoCapture(open_src, api)
+                    if (isinstance(open_src, int) and api != cv2.CAP_ANY)
+                    else cv2.VideoCapture(open_src)
                 )
                 if not cap.isOpened():
                     cap.release()

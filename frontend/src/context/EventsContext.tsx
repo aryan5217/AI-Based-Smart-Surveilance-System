@@ -215,9 +215,10 @@ export function EventsProvider({ children }: { children: React.ReactNode }) {
           if (!isObject(raw) || typeof raw.engine_status !== 'string') return;
           setLatestHealth({
             engine_status: raw.engine_status,
-            fps: typeof raw.fps === 'number' ? raw.fps : 0,
-            ai_fps: typeof raw.ai_fps === 'number' ? raw.ai_fps : 0,
-            cameras_online: typeof raw.cameras_online === 'number' ? raw.cameras_online : 0,
+            fps: typeof raw.fps === 'number' ? raw.fps : undefined,
+            ai_fps: typeof raw.ai_fps === 'number' ? raw.ai_fps : undefined,
+            cameras_online:
+              typeof raw.cameras_online === 'number' ? raw.cameras_online : undefined,
           });
         } catch {
           // Ignore malformed SSE payload

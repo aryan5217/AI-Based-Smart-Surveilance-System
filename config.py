@@ -136,7 +136,7 @@ WEAPONS_MODEL_SHA256 = _env("WEAPONS_MODEL_SHA256", "")
 
 
 def redact_camera_source(source: object) -> str:
-    """Strip embedded user:pass@ and query-string secrets from RTSP/HTTP URLs."""
+    """Strip embedded user:pass@ and query/fragment/param secrets from RTSP/HTTP URLs."""
     raw = str(source if source is not None else "").strip()
     if "://" not in raw:
         return raw
@@ -150,13 +150,24 @@ def redact_camera_source(source: object) -> str:
         # Safely strip any credentials before the last '@' inside authority,
         # even when passwords contain literal '?' or '#' characters.
         if "@" in authority:
-            authority = authority.rsplit("@", 1)[1]
+            before_at, after_at = authority.rsplit("@", 1)
+            # Reject ambiguous '@' appearing after query/fragment/param delimiters
+            if "@" in before_at and any(sep in before_at for sep in ("?", "#", ";")):
+                return "[redacted-url]"
+            authority = after_at
+        # If query/fragment/param delimiter appears before any '/', any '/' was
+        # part of the query/fragment/param payload, not a URL path.
+        if any(sep in authority for sep in ("?", "#", ";")):
+            path_and_more = ""
+        # Strip query/fragment/params from authority for pathless URLs
+        # (e.g. rtsp://user:pass@192.168.1.10:554?token=abc/SECRET)
+        authority = authority.split("?", 1)[0].split("#", 1)[0].split(";", 1)[0].strip()
         # Reject unencoded '/' inside userinfo (which leaves '@' in path/query/fragment)
         if "@" in path_and_more:
             return "[redacted-url]"
         # Strip query/fragment/params from display string so token/password params never leak
         clean_path = path_and_more.split("?", 1)[0].split("#", 1)[0].split(";", 1)[0]
-        if not authority:
+        if not authority or any(ord(ch) < 32 or ch.isspace() for ch in authority):
             return "[redacted-url]"
         return f"{scheme}://{authority}{clean_path}"
     except ValueError:
@@ -375,6 +386,7 @@ FLASK_HOST = _env("FLASK_HOST", "127.0.0.1")
 FLASK_PORT = _env_int("FLASK_PORT", 5000, minimum=1, maximum=65535)
 FLASK_DEBUG = _env_bool("FLASK_DEBUG", False)
 ALLOW_NON_LOCAL_BIND = _env_bool("ALLOW_NON_LOCAL_BIND", False)
+ALLOW_INSECURE_NON_LOCAL_HTTP = _env_bool("ALLOW_INSECURE_NON_LOCAL_HTTP", False)
 
 AUTH_REQUIRED = _env_bool("AUTH_REQUIRED", True)
 ADMIN_ID = _env("ADMIN_ID", "Admin")
@@ -581,8 +593,20 @@ def validate_security_config() -> None:
                 f"STREAM_HOST={STREAM_HOST!r} is non-loopback; set ALLOW_NON_LOCAL_BIND=true "
                 "only after reviewing TLS/reverse-proxy security."
             )
-    elif FLASK_HOST not in LOOPBACK_HOSTS and not AUTH_REQUIRED:
-        raise ValueError("AUTH_REQUIRED=false is forbidden on non-loopback bindings.")
+    else:
+        if FLASK_HOST not in LOOPBACK_HOSTS:
+            if not AUTH_REQUIRED:
+                raise ValueError("AUTH_REQUIRED=false is forbidden on non-loopback bindings.")
+            if not SESSION_COOKIE_SECURE and not ALLOW_INSECURE_NON_LOCAL_HTTP:
+                raise ValueError(
+                    "Non-loopback FLASK_HOST requires HTTPS (SESSION_COOKIE_SECURE=true / "
+                    "https:// DASHBOARD_PUBLIC_URL) or explicit ALLOW_INSECURE_NON_LOCAL_HTTP=true."
+                )
+        if STREAM_HOST not in LOOPBACK_HOSTS and not ALLOW_INSECURE_NON_LOCAL_HTTP:
+            raise ValueError(
+                "Non-loopback STREAM_HOST serves plaintext HTTP MJPEG and requires explicit "
+                "ALLOW_INSECURE_NON_LOCAL_HTTP=true (or bind STREAM_HOST to 127.0.0.1)."
+            )
 
     _validate_http_url("DASHBOARD_PUBLIC_URL", DASHBOARD_PUBLIC_URL)
     _validate_http_url("STREAM_PUBLIC_URL", STREAM_PUBLIC_URL)

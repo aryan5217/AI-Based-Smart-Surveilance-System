@@ -20,9 +20,19 @@ Sentinel AI includes an **Isolated Demonstration Mode** (`/demo`) designed for l
 
 ---
 
-## 2. Manual Physical Hardware Testing Checklist (Windows PC)
+## 2. Supported Runtime Versions & Model Weights
 
-### A. Built-In / USB Webcam (Verified on `Chicony USB2.0 Camera`, Index `0`)
+| Runtime / Asset | Supported Version | Notes |
+| --- | --- | --- |
+| Python | **3.11 – 3.13** (`>= 3.11`) | Isolated `.venv` created by `scripts/setup.ps1`; global site-packages untouched |
+| Node.js / npm | **20+ LTS** | Required for Vite 6 frontend production builds (`frontend/dist/`) |
+| YOLOv8s Weights | `yolov8s.pt` (official COCO) | Not tracked in Git `HEAD`; download locally via `YOLO('yolov8s.pt')` and optionally pin `YOLO_MODEL_SHA256=1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a` |
+
+---
+
+## 3. Manual Physical Hardware Testing Checklist (Windows PC)
+
+### A. Built-In / USB Webcam (Typical Index `0`)
 1. Set `CAMERA_ID=0` in `.env` (try `0`, `1`, or `2` if multiple webcams exist).
 2. Launch with `powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1`.
 3. Sign in at `http://127.0.0.1:5000` and open **Live monitoring** (`/live`). Confirm smooth live preview and capture FPS vs AI inference FPS on **System health** (`/health`).
@@ -42,7 +52,7 @@ Sentinel AI includes an **Isolated Demonstration Mode** (`/demo`) designed for l
 
 ---
 
-## 3. Troubleshooting
+## 4. Troubleshooting
 
 | Symptom | Likely Cause | Fix |
 | --- | --- | --- |
@@ -56,12 +66,24 @@ Sentinel AI includes an **Isolated Demonstration Mode** (`/demo`) designed for l
 
 ---
 
-## 4. Known Issues & Future Roadmap
+## 5. Known Issues, Privacy Hygiene & Future Roadmap
 
 ### Current Known Limitations
 - **Upstream Pillow Advisory (`CVE-2026-137940`):** `pillow 13.0.0` is the latest PyPI release as of verification (`13.1.0` not yet published). Sentinel AI never imports `PIL.ImageMath` and rejects TIFF uploads; upgrade Pillow as soon as `13.1.0` ships.
 - **Local/LAN Deployment Scope:** Intended for localhost or reverse-proxied trusted LAN deployments, not direct unencrypted public internet exposure.
-- **Physical RTSP Camera Testing:** Verified on real physical USB webcam (`Chicony USB2.0 Camera`) and automated RTSP integration suites; physical LAN RTSP camera testing remains manual per Section 2B above.
+- **Physical RTSP Camera Testing:** Verified with local USB webcam hardware and automated RTSP integration suites; physical LAN RTSP camera testing remains manual per Section 3B above.
+
+### Optional: Using a GitHub Noreply Email for Future Commits (No History Rewrite)
+If you want future local commits in this repository to avoid exposing a personal email address without rewriting existing Git history:
+
+```powershell
+# Replace <USER_ID> and <USERNAME> with your GitHub account's noreply email
+# (Find it in GitHub -> Settings -> Emails -> "Keep my email addresses private")
+git config user.email "<USER_ID>+<USERNAME>@users.noreply.github.com"
+
+# Verify the repository-local setting
+git config --local user.email
+```
 
 ### Recommended Future Enhancements
 1. **ONNX Runtime / OpenVINO Acceleration:** Export `yolov8s` to ONNX/OpenVINO for 2x–3x faster CPU inference on Intel/AMD laptops.

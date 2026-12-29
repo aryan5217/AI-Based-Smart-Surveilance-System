@@ -29,9 +29,9 @@ All `/api/*` endpoints (except `/api/health`, `/api/config`, `/api/auth/login`, 
 | | `/api/cameras/<cam_name>/state` | `PATCH`, `POST` | `admin`, `operator` | Real backend-controlled camera activation/deactivation |
 | | `/api/cameras/test` | `POST` | `admin` | SSRF-checked, TCP + OpenCV bounded connection test |
 | **Zones** | `/api/zones` | `GET`, `POST` | Auth (scoped) / `admin` | List or create normalized polygon ROI / restricted / privacy mask |
-| | `/api/zones/<id>` | `PUT`, `PATCH`, `DELETE` | `admin` | Update/toggle or delete zone (triggers live worker reload) |
-| **Alerts** | `/api/alerts`, `/api/stats`, `/api/analytics` | `GET` | Auth (Viewer-scoped) | Paginated/filtered alerts, KPI totals, 7–90d trend analytics |
-| | `/api/alerts/<id>/acknowledge` | `POST` | `admin`, `operator` | Quick acknowledge alert |
+| | `/api/zones/<id>` | `PATCH`, `DELETE` | `admin` | Update/toggle or delete zone (triggers live worker reload) |
+| **Alerts** | `/api/alerts`, `/api/stats`, `/api/analytics` | `GET` | Auth (Viewer-scoped) | Paginated/filtered alerts, KPI totals, 1–60d trend analytics |
+| | `/api/alerts/acknowledge/<id>` | `POST` | `admin`, `operator` | Quick acknowledge alert |
 | | `/api/alerts/<id>/status` | `PATCH` | `admin`, `operator` | Transition `new` / `acknowledged` / `resolved` + optional note |
 | | `/api/alerts/<id>/notes`, `/history` | `POST`, `GET` | `admin`, `operator` / Auth | Add operator note; view triage history timeline |
 | | `/api/alerts/bulk-acknowledge` | `POST` | `admin`, `operator` | Bulk acknowledge multiple alert IDs |
@@ -44,10 +44,10 @@ All `/api/*` endpoints (except `/api/health`, `/api/config`, `/api/auth/login`, 
 | **Notifications** | `/api/notifications/settings` | `GET`, `PATCH` | Auth (redacted) / `admin` | Read or update in-app/SMTP/Telegram/ntfy preferences |
 | | `/api/notifications/test`, `/logs` | `POST`, `GET` | `admin` / `admin`, `operator` | Trigger safe test notification; view delivery history |
 | **Users & Audit** | `/api/users`, `/api/users/<id>` | `GET`, `POST`, `PATCH`, `DELETE` | `admin` | RBAC account management & immediate session revocation |
-| | `/api/audit-logs`, `/api/system/health` | `GET` | `admin` / Auth (scoped) | Security audit log & host/engine/model telemetry |
+| | `/api/audit-logs`, `/api/system/health` | `GET` | `admin` / Auth (scoped) | Security audit log & scoped host/engine/model telemetry |
 | **Demo Mode** | `/api/demo/overview`, `/stream/<cam>`, `/footage/<id>` | `GET` | Auth | Isolated synthetic demo overview, MJPEG feeds & MP4 clip |
-| | `/api/demo/simulate`, `/alerts/<id>/status`, `/reset` | `POST`, `PATCH` | `admin`, `operator` | Trigger simulated events, triage demo alerts, reset demo DB |
-| **Biometrics** | `/api/faces`, `/api/faces/register`, `/api/faces/<id>` | `GET`, `POST`, `PATCH`, `DELETE` | `admin` | Locked off by default (`BIOMETRICS_ENABLED=false` returns `403`) |
+| | `/api/demo/simulate-event`, `/alerts/<id>/status`, `/reset` | `POST`, `PATCH` | `admin`, `operator` | Trigger simulated events, triage demo alerts, reset demo DB |
+| **Biometrics** | `/api/faces`, `/api/faces/register`, `/api/faces/<id>/access-level`, `/api/faces/<id>` | `GET`, `POST`, `PATCH`, `DELETE` | `admin`/`operator` (`GET`), `admin` (writes) | Enrollment (`POST /api/faces/register`) locked off (`403`) by default (`BIOMETRICS_ENABLED=false`) |
 
 ---
 
@@ -70,7 +70,7 @@ SQLite runs in `WAL` mode (`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL
 | `system_heartbeat` | Engine component heartbeats (`ai_engine`, PID, capture FPS, AI FPS, verified `models_json`) |
 | `known_faces` | Biometric metadata table (unused while `BIOMETRICS_ENABLED=false`) |
 
-**Isolated Demo Database (`data/demo/demo_sentinel.db`):** Separate SQLite file containing `demo_cameras`, `demo_alerts`, and `demo_recordings` — never joins or writes to `data/surveillance.db`.
+**Isolated Demo Database (`data/demo/demo_sentinel.db`):** Separate SQLite file containing `demo_alerts` and `demo_footage` (with in-memory simulated camera definitions) — never joins or writes to `data/surveillance.db`.
 
 ---
 

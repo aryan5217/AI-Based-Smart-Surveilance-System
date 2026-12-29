@@ -91,6 +91,8 @@ def restrict_file_permissions(file_path: str) -> bool:
     username = (os.environ.get("USERNAME") or "").strip()
     if not username:
         return False
+    domain = (os.environ.get("USERDOMAIN") or "").strip()
+    principal = f"{domain}\\{username}" if domain else username
     icacls_exe = os.path.join(
         os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe"
     )
@@ -98,7 +100,7 @@ def restrict_file_permissions(file_path: str) -> bool:
         return False
     try:
         proc = subprocess.run(  # noqa: S603  # nosec B603
-            [icacls_exe, file_path, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+            [icacls_exe, file_path, "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],
             capture_output=True,
             text=True,
             timeout=3,
@@ -106,6 +108,16 @@ def restrict_file_permissions(file_path: str) -> bool:
         )
         if proc.returncode == 0:
             return True
+        if domain:
+            fallback = subprocess.run(  # noqa: S603  # nosec B603
+                [icacls_exe, file_path, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if fallback.returncode == 0:
+                return True
         logger.warning(
             "Unable to restrict Windows NTFS ACL on %s (rc=%s); apply manual icacls hardening.",
             os.path.basename(file_path),

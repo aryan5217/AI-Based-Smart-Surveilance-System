@@ -43,7 +43,11 @@ import database as db
 from sentinel.events import event_bus, format_sse
 from sentinel.health import collect_system_health
 from sentinel.routes_phase4 import register_phase4_routes
-from sentinel.storage import get_storage_usage, run_retention_sweep
+from sentinel.storage import (
+    get_storage_usage,
+    invalidate_storage_cache,
+    run_retention_sweep,
+)
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
@@ -520,7 +524,28 @@ def create_app(
     def _ui_root() -> tuple[str, bool]:
         if os.path.isfile(os.path.join(frontend_dist, "index.html")):
             return frontend_dist, True
-        return legacy_static, False
+        return frontend_dist, False
+
+    def _serve_spa_index() -> Response:
+        ui_dir, ready = _ui_root()
+        if not ready:
+            body = (
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<title>Sentinel AI — Frontend Build Required</title></head>"
+                "<body><h1>Sentinel AI Console Not Built</h1>"
+                "<p>Run <code>cd frontend &amp;&amp; npm ci &amp;&amp; npm run build</code> "
+                "or <code>powershell -ExecutionPolicy Bypass -File .\\scripts\\setup.ps1</code>, "
+                "then reload this page.</p></body></html>"
+            )
+            return Response(
+                body,
+                status=503,
+                mimetype="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+        resp = send_from_directory(ui_dir, "index.html")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     flask_app = Flask(__name__, static_folder=legacy_static)
     flask_app.secret_key = config.SECRET_KEY
@@ -601,33 +626,18 @@ def create_app(
             resp.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
-        _, using_spa_build = _ui_root()
-        if using_spa_build:
-            csp_policy = (
-                "default-src 'self'; "
-                "img-src 'self' data: blob:; "
-                "media-src 'self' blob:; "
-                "style-src 'self'; "
-                "font-src 'self'; "
-                "script-src 'self'; "
-                "connect-src 'self'; "
-                "frame-ancestors 'none'; "
-                "object-src 'none'; "
-                "base-uri 'self'"
-            )
-        else:
-            csp_policy = (
-                "default-src 'self'; "
-                "img-src 'self' data: blob:; "
-                "media-src 'self' blob:; "
-                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                "font-src 'self' https://fonts.gstatic.com; "
-                "script-src 'self' 'unsafe-inline'; "
-                "connect-src 'self'; "
-                "frame-ancestors 'none'; "
-                "object-src 'none'; "
-                "base-uri 'self'"
-            )
+        csp_policy = (
+            "default-src 'self'; "
+            "img-src 'self' data: blob:; "
+            "media-src 'self' blob:; "
+            "style-src 'self'; "
+            "font-src 'self'; "
+            "script-src 'self'; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'; "
+            "object-src 'none'; "
+            "base-uri 'self'"
+        )
         resp.headers.setdefault("Content-Security-Policy", csp_policy)
         if (
             request.path.startswith("/api/")
@@ -669,10 +679,7 @@ def create_app(
     # ── DASHBOARD & SPA ROUTES ───────────────────────────────
     @flask_app.route("/")
     def index():
-        ui_dir, _ = _ui_root()
-        resp = send_from_directory(ui_dir, "index.html")
-        resp.headers["Cache-Control"] = "no-store"
-        return resp
+        return _serve_spa_index()
 
     @flask_app.route("/assets/<path:filename>")
     def frontend_assets(filename: str):
@@ -695,10 +702,7 @@ def create_app(
     @flask_app.route("/settings")
     @flask_app.route("/login")
     def spa_route():
-        ui_dir, _ = _ui_root()
-        resp = send_from_directory(ui_dir, "index.html")
-        resp.headers["Cache-Control"] = "no-store"
-        return resp
+        return _serve_spa_index()
 
     @flask_app.route("/api/health", methods=["GET"])
     def health():
@@ -1009,9 +1013,18 @@ def create_app(
                     if active_sess is None:
                         break
                     if active_sess.get("role") == "viewer":
-                        ev_cam = (msg.get("data") or {}).get("camera_name")
+                        ev_name = msg.get("event")
+                        ev_data = msg.get("data") or {}
+                        if ev_name == "health":
+                            # Strip global cross-camera counts and aggregate FPS for scoped viewers
+                            yield format_sse(
+                                "health",
+                                {"engine_status": ev_data.get("engine_status", "offline")},
+                            )
+                            continue
+                        ev_cam = ev_data.get("camera_name")
                         allowed = active_sess.get("allowed_cameras") or []
-                        if ev_cam and ev_cam not in allowed:
+                        if not ev_cam or ev_cam not in allowed:
                             continue
                     yield format_sse(msg["event"], msg["data"])
             finally:
@@ -1091,6 +1104,7 @@ def create_app(
         scope = _allowed_cameras_scope()
         if scope is not None:
             cam_block = payload.get("cameras")
+            filtered: list[dict[str, object]] = []
             if isinstance(cam_block, dict) and isinstance(cam_block.get("items"), list):
                 filtered = [c for c in cam_block["items"] if c.get("name") in scope]
                 payload["cameras"] = {
@@ -1100,7 +1114,42 @@ def create_app(
                     "items": filtered,
                 }
             elif isinstance(cam_block, list):
-                payload["cameras"] = [c for c in cam_block if c.get("name") in scope]
+                filtered = [c for c in cam_block if c.get("name") in scope]
+                payload["cameras"] = filtered
+            # Scope aggregate engine FPS strictly to viewer's permitted cameras
+            engine_block = payload.get("engine")
+            if isinstance(engine_block, dict):
+                scoped_fps = round(sum(float(c.get("fps") or 0.0) for c in filtered), 1)
+                scoped_ai_fps = (
+                    round(
+                        sum(float(c.get("ai_fps") or 0.0) for c in filtered) / len(filtered),
+                        2,
+                    )
+                    if filtered
+                    else 0.0
+                )
+                engine_block["fps"] = scoped_fps
+                engine_block["ai_fps"] = scoped_ai_fps
+            # Scope footage/snapshot storage counters via direct SQL aggregate (no 500-row cap)
+            storage_block = payload.get("storage")
+            if isinstance(storage_block, dict):
+                scoped_count, scoped_kb = (
+                    db.get_scoped_footage_stats(scope) if scope else (0, 0)
+                )
+                scoped_bytes = int(scoped_kb * 1024)
+                quota_gb = float(storage_block.get("quota_gb") or config.MAX_FOOTAGE_DISK_GB)
+                quota_bytes = int(max(0.05, quota_gb) * (1024**3))
+                storage_block["footage_bytes"] = scoped_bytes
+                storage_block["footage_mb"] = round(scoped_bytes / (1024**2), 2)
+                storage_block["footage_files"] = scoped_count
+                storage_block["snapshot_bytes"] = 0
+                storage_block["snapshot_mb"] = 0.0
+                storage_block["snapshot_files"] = 0
+                storage_block["quota_used_pct"] = (
+                    round(min(100.0, (scoped_bytes / quota_bytes) * 100.0), 1)
+                    if quota_bytes
+                    else 0.0
+                )
             payload.pop("notifications", None)
         return jsonify(payload)
 
@@ -1497,6 +1546,7 @@ def create_app(
             )
 
         db.delete_footage(footage_id)
+        invalidate_storage_cache()
         _audit("footage_delete", "success", resource=f"/api/footage/{footage_id}")
         return jsonify(
             {

@@ -588,6 +588,36 @@ def get_camera_runtime_source(db_connection, name: str) -> tuple[int | str | Non
     return decrypted, cam_type
 
 
+def _sync_users_on_camera_change(
+    conn: sqlite3.Connection,
+    old_name: str,
+    new_name: str | None,
+    now: str,
+) -> int:
+    """Keep users.allowed_cameras_json synchronized and revoke affected viewer sessions."""
+    rows = conn.execute("SELECT id, allowed_cameras_json FROM users").fetchall()
+    updated_users = 0
+    for row in rows:
+        cams = [str(c) for c in _parse_json_list(row["allowed_cameras_json"])]
+        if old_name not in cams:
+            continue
+        next_cams: list[str] = []
+        for cam in cams:
+            if cam == old_name:
+                if new_name is not None and new_name not in next_cams:
+                    next_cams.append(new_name)
+            elif cam not in next_cams:
+                next_cams.append(cam)
+        uid = int(row["id"])
+        conn.execute(
+            "UPDATE users SET allowed_cameras_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(next_cams), now, uid),
+        )
+        conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (uid,))
+        updated_users += 1
+    return updated_users
+
+
 def upsert_camera_config(
     db_connection,
     *,
@@ -666,6 +696,7 @@ def upsert_camera_config(
                     "UPDATE camera_zones SET camera_name = ? WHERE camera_name = ?",
                     (clean_name, existing_name),
                 )
+                _sync_users_on_camera_change(conn, existing_name, clean_name, now)
             next_status = (
                 "deactivated" if not enabled else str(existing_row["status"] or "connecting")
             )
@@ -720,10 +751,15 @@ def upsert_camera_config(
 
 
 def delete_camera_config(db_connection, name: str) -> bool:
+    now = _now_str()
     with db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM camera_zones WHERE camera_name = ?", (name,))
         cur = conn.execute("DELETE FROM cameras WHERE name = ?", (name,))
-        return cur.rowcount > 0
+        if cur.rowcount > 0:
+            _sync_users_on_camera_change(conn, name, None, now)
+            return True
+        return False
 
 
 # ── CAMERA ZONES (ROI / RESTRICTED / PRIVACY MASK) ───────────

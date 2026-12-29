@@ -9,11 +9,12 @@ const DAY_WINDOWS = [7, 14, 30, 60] as const;
 
 function sanitizeCsvCell(value: string | number): string {
   const str = String(value);
-  const trimmed = str.trimStart();
+  const trimmed = str.replace(/^[\s\ufeff]+/, '');
   const isFormula =
-    (trimmed.length > 0 && '=+-@'.includes(trimmed[0])) ||
+    (trimmed.length > 0 && '=+-@|'.includes(trimmed[0])) ||
     str.startsWith('\t') ||
-    str.startsWith('\r');
+    str.startsWith('\r') ||
+    str.startsWith('\ufeff');
   const safe = isFormula ? `'${str}` : str;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }

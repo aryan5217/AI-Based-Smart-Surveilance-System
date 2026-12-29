@@ -25,7 +25,7 @@ Designed for secure localhost and trusted-LAN surveillance operations, privacy-f
 
 ## Verified AI Detection Capabilities
 
-Sentinel AI ships with **Ultralytics YOLOv8s (`yolov8s.pt`)** trained on the standard **80 COCO classes**:
+Sentinel AI uses **Ultralytics YOLOv8s (`yolov8s.pt`)** trained on the standard **80 COCO classes**. To keep the repository lightweight and respect upstream AGPL-3.0 weight licensing, `yolov8s.pt` is **not** tracked in Git `HEAD` and is downloaded locally during setup (with optional SHA-256 verification via `YOLO_MODEL_SHA256`).
 
 | Capability | Status with Default `yolov8s.pt` | Notes |
 | --- | --- | --- |
@@ -62,9 +62,9 @@ flowchart LR
 
 ## Technology Stack
 
-- **Backend:** Python 3.11+ (verified on Python 3.13.17), Flask 3, Waitress, SQLite (WAL mode), `cryptography` (Fernet/MultiFernet), `psutil`, `Pillow`, `python-dotenv`
+- **Backend:** Python 3.11+ (supported: Python 3.11–3.13), Flask 3, Waitress, SQLite (WAL mode), `cryptography` (Fernet/MultiFernet), `psutil`, `Pillow`, `python-dotenv`
 - **AI & Computer Vision:** OpenCV (`opencv-python`), NumPy, Ultralytics YOLOv8 (`yolov8s.pt`), PyTorch
-- **Frontend:** React 19, TypeScript 5.8 (strict), Vite 6, React Router 7, `lucide-react`, self-hosted `IBM Plex Sans` & `IBM Plex Mono`, Hallmark CSS token design system (zero `unsafe-inline` CSP)
+- **Frontend:** Node.js 20+ LTS, React 19, TypeScript 5.8 (strict), Vite 6, React Router 7, `lucide-react`, self-hosted `IBM Plex Sans` & `IBM Plex Mono`, strict zero-`unsafe-inline` CSP
 - **Verification Tooling:** `pytest`, `pytest-cov`, `ruff`, `bandit`, `pip-audit`, ESLint + `jsx-a11y`, Vitest 4 + React Testing Library + `axe-core`, Playwright (Chromium, Firefox, WebKit)
 
 ---
@@ -124,8 +124,21 @@ Runtime files created automatically and excluded from Git: `data/surveillance.db
 
 ### Prerequisites
 - **Windows 10 / 11** (64-bit)
-- **Python 3.11+** (verified on Python 3.13; global site-packages are never modified)
-- **Node.js 20+ LTS** and `npm` (for building the React console)
+- **Python 3.11 – 3.13** (`>= 3.11` enforced by `scripts/setup.ps1`; global site-packages are never modified)
+- **Node.js 20+ LTS** and `npm` (`>= 20` enforced by `scripts/setup.ps1` for building the React console)
+
+### Model Weights Acquisition (`yolov8s.pt`)
+`yolov8s.pt` is excluded from Git `HEAD`. To enable real-time YOLO object detection locally, download the official Ultralytics `yolov8s.pt` weights into the repository root and verify its SHA-256 digest:
+
+```powershell
+# Download official yolov8s.pt via Ultralytics into the repository root
+.\.venv\Scripts\python.exe -c "from ultralytics import YOLO; YOLO('yolov8s.pt')"
+
+# Verify SHA-256 integrity (expected: 1F47A78BF100391C2A140B7AC73A1CAAE18C32779BE7D310658112F7AC9AA78A)
+Get-FileHash -Algorithm SHA256 .\yolov8s.pt
+```
+
+Set `YOLO_MODEL_SHA256=1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a` in `.env` to enforce integrity verification on every startup. *(Demo Mode works without model weights via `.\scripts\start.ps1 -NoAi`.)*
 
 ### Option A — Automated Windows Setup & Start (Recommended)
 
@@ -238,13 +251,14 @@ Pop-Location
 
 ## Security Limitations & Further Documentation
 
-- **Localhost / Trusted-LAN Scope:** Sentinel AI is designed for localhost (`127.0.0.1`) or trusted-LAN use behind a properly configured TLS reverse proxy. Do **not** expose raw HTTP to the public internet.
+- **Localhost / Trusted-LAN Scope:** Sentinel AI is designed for localhost (`127.0.0.1`) or trusted-LAN use behind a properly configured TLS reverse proxy. Non-loopback bindings (`ALLOW_NON_LOCAL_BIND=true`) require HTTPS (`SESSION_COOKIE_SECURE=true`) unless `ALLOW_INSECURE_NON_LOCAL_HTTP=true` is explicitly set. Do **not** expose raw HTTP to the public internet.
 - **Host Compromise Boundary:** Encryption at rest protects RTSP credentials in SQLite files and offline backups, but cannot protect credentials against an attacker with full code execution on the running host.
-- **Upstream Advisory Disclosure:** `pillow 13.0.0` currently carries `CVE-2026-137940` (`ImageMath` mode-`I` TIFF; `13.1.0` not yet published on PyPI). Sentinel AI never imports `PIL.ImageMath` and rejects TIFF uploads.
-- **AI Model Licensing (`AGPL-3.0`):** `ultralytics` and `yolov8s.pt` are licensed under **AGPL-3.0** by Ultralytics. Review licensing terms before redistributing publicly or embedding in proprietary products.
+- **Upstream Advisory Disclosure:** `pillow 13.0.0` carries `CVE-2026-137940` (`ImageMath` mode-`I` TIFF; upgrade when `13.1.0` is published on PyPI). Sentinel AI never imports `PIL.ImageMath` and rejects TIFF uploads.
+- **AI Model & Third-Party Licensing:** `ultralytics` and `yolov8s.pt` are licensed under **GNU AGPL-3.0** by Ultralytics. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for verified upstream licenses and required attribution notices (including SIL OFL-1.1 for IBM Plex and ISC for Lucide).
 
 ### Detailed Documentation
 - [System Architecture, API & Database Schema](docs/ARCHITECTURE.md)
 - [Security Architecture, Encryption Keys, Backups, Privacy & Licensing](docs/SECURITY_AND_PRIVACY.md)
+- [Third-Party Licenses & Attribution Notices](THIRD_PARTY_NOTICES.md)
 - [Hardware Testing Checklist, Demo Guide, Troubleshooting & Roadmap](docs/OPERATIONS_AND_DEMO.md)
 - [Modernization Roadmap & Checkpoint Log](docs/ROADMAP.md)

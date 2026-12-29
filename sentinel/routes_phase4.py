@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -22,12 +23,15 @@ from sentinel.zones import test_camera_connection
 _DEMO_STREAM_SEMAPHORE = threading.BoundedSemaphore(4)
 
 
+_LEADING_WS_OR_BOM_RE = re.compile(r"^[\s\ufeff]+")
+
+
 def _safe_csv_cell(value: Any) -> str:
-    """Neutralize spreadsheet formula/DDE prefixes (=, +, -, @, |, tab, CR) on CSV export."""
+    """Neutralize spreadsheet formula/DDE prefixes (=, +, -, @, |, tab, CR, BOM) on CSV export."""
     text = str("" if value is None else value)
-    if text and text[0] in ("=", "+", "-", "@", "|", "\t", "\r"):
+    if text and text[0] in ("=", "+", "-", "@", "|", "\t", "\r", "\ufeff"):
         return "'" + text
-    stripped = text.lstrip()
+    stripped = _LEADING_WS_OR_BOM_RE.sub("", text)
     if stripped and stripped[0] in ("=", "+", "-", "@", "|"):
         return "'" + text
     return text

@@ -26,7 +26,10 @@ $PythonCmd = Get-Command python -ErrorAction SilentlyContinue
 if (-not $PythonCmd) {
     throw "Python 3.11+ was not found on PATH. Install Python 3.11+ and retry."
 }
-$PyVer = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+$PyVer = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}'); raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+if ($LASTEXITCODE -ne 0) {
+    throw "Python 3.11+ is required (detected Python $PyVer at $($PythonCmd.Source))."
+}
 Write-Host "Detected Python $PyVer at $($PythonCmd.Source)"
 
 # 2. Create isolated .venv if missing
@@ -63,9 +66,14 @@ if (-not (Test-Path $EnvFile) -and (Test-Path $ExampleFile)) {
 
 # 5. Build React + Vite + TypeScript frontend
 if (-not $SkipFrontend) {
+    $NodeCmd = Get-Command node -ErrorAction SilentlyContinue
     $NpmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-    if (-not $NpmCmd) {
-        throw "Node.js / npm.cmd was not found on PATH. Install Node.js 20+ LTS and retry."
+    if (-not $NodeCmd -or -not $NpmCmd) {
+        throw "Node.js 20+ LTS and npm.cmd were not found on PATH. Install Node.js 20+ LTS and retry."
+    }
+    $NodeMajor = [int]((& node -p "process.versions.node.split('.')[0]") -replace '\D', '')
+    if ($LASTEXITCODE -ne 0 -or $NodeMajor -lt 20) {
+        throw "Node.js 20+ LTS is required for Vite 6 (detected major version $NodeMajor)."
     }
     Push-Location (Join-Path $RepoRoot "frontend")
     try {

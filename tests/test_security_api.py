@@ -269,24 +269,23 @@ def test_biometric_registration_disabled_by_default_and_strict_when_enabled(
 @pytest.mark.security
 def test_dashboard_html_has_sentinel_branding_and_no_raw_xss_patterns(client):
     resp = client.get("/")
-    assert resp.status_code == 200
+    assert resp.status_code in (200, 503)
     html = resp.get_data(as_text=True)
     assert "Sentinel AI" in html
     assert "OmniEye" not in html
     csp = resp.headers.get("Content-Security-Policy", "")
-    # When serving the Vite React production build, unsafe-inline must be absent from CSP
-    if 'id="root"' in html:
-        assert "'unsafe-inline'" not in csp
-        assert "script-src 'self'" in csp
-        assert "style-src 'self'" in csp
-        assert "<script>" not in html.lower()
-        # SPA client routes also serve index.html while /api/* stays JSON 404
+    # Strict zero-unsafe-inline CSP must apply on every response (SPA build or 503 build notice)
+    assert "'unsafe-inline'" not in csp
+    assert "fonts.googleapis.com" not in csp
+    assert "script-src 'self'" in csp
+    assert "style-src 'self'" in csp
+    assert "<script>" not in html.lower()
+    if resp.status_code == 200 and 'id="root"' in html:
         assert client.get("/live").status_code == 200
         assert client.get("/alerts").status_code == 200
-        assert client.get("/api/does-not-exist").status_code == 401
     else:
-        assert "X-CSRF-Token" in html
-        assert "escapeHtml" in html
+        assert client.get("/live").status_code == 503
+    assert client.get("/api/does-not-exist").status_code == 401
 
 
 @pytest.mark.integration

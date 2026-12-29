@@ -5,10 +5,10 @@
 Sentinel AI is built for **local-first / trusted-LAN operation** (`FLASK_HOST=127.0.0.1`, `ALLOW_NON_LOCAL_BIND=false` by default):
 
 - **Authentication & Sessions:** Constant-time username checks + Werkzeug `scrypt` password hashing; SHA-256-hashed session tokens stored in SQLite (`HttpOnly`, `SameSite=Lax`, conditional `Secure` + HSTS when served over HTTPS); login rate limiting (`429` + `Retry-After`); O(1) in-memory session-revocation epoch + periodic SQLite checks across active MJPEG streams and SSE connections.
-- **Authorization (RBAC):** Server-side enforcement on every protected endpoint (`admin`, `operator`, and camera-scoped `viewer`). Viewers cannot enumerate cameras, snapshots, recordings, alerts, or SSE events outside their explicit `allowed_cameras`.
-- **CSRF, CORS & CSP:** Per-session `X-CSRF-Token` + `Origin` verification on all mutating endpoints; strict `CORS_ALLOWED_ORIGINS` (wildcards `*` rejected at startup); strict Content-Security-Policy with zero `unsafe-inline` scripts/styles when serving `frontend/dist/`.
-- **SSRF & Input Validation:** Camera RTSP URLs and HTTPS notification webhooks reject `file://`, `http://`, loopback, link-local/cloud metadata (`169.254.169.254`, `100.100.100.200`), CGNAT (`100.64.0.0/10`), multicast, reserved IPs, and unencoded `/` or `@` injection in userinfo.
-- **Path Containment & Exports:** Footage/snapshot/face file operations enforce `islink=False`, `os.path.realpath`, `os.path.commonpath`, and extension allowlists. CSV exports neutralize spreadsheet formula/DDE injection (including Unicode whitespace prefixes).
+- **Authorization (RBAC):** Server-side enforcement on every protected endpoint (`admin`, `operator`, and camera-scoped `viewer`). Viewers cannot enumerate cameras, snapshots, recordings, alerts, aggregate multi-camera FPS, or SSE events outside their explicit `allowed_cameras`. Camera renames and deletions automatically synchronize `users.allowed_cameras_json` and revoke affected viewer sessions.
+- **CSRF, CORS & CSP:** Per-session `X-CSRF-Token` + `Origin` verification on all mutating endpoints; strict `CORS_ALLOWED_ORIGINS` (wildcards `*` rejected at startup); strict Content-Security-Policy with zero `unsafe-inline` scripts/styles on all responses (legacy inline-script fallback retired; returns `503` if `frontend/dist/` is not built). Non-loopback bindings (`ALLOW_NON_LOCAL_BIND=true`) require HTTPS (`SESSION_COOKIE_SECURE=true`) unless `ALLOW_INSECURE_NON_LOCAL_HTTP=true` is explicitly set.
+- **SSRF & Input Validation:** Camera RTSP URLs and HTTPS notification webhooks reject `file://`, `http://`, loopback, link-local/cloud metadata (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`), CGNAT (`100.64.0.0/10`), multicast, reserved IPs, obfuscated IPv4 literals, port `0`, and unencoded `/` or `@` injection in userinfo. Outbound HTTPS notifications pin TCP connections to the validated resolved IP while preserving TLS SNI verification, and RTSP camera workers re-validate DNS on open/reconnect. URL redaction strips credentials, queries, fragments, and parameters even on pathless RTSP URLs.
+- **Path Containment & Exports:** Footage/snapshot/face file operations enforce `islink=False`, `os.path.realpath`, `os.path.commonpath`, and extension allowlists. CSV exports neutralize spreadsheet formula/DDE injection (including Unicode whitespace and UTF-8 BOM prefixes).
 
 ---
 
@@ -30,8 +30,8 @@ icacls .\data\.credentials.key
 icacls .\data\.secret_key
 
 # Restrict strictly to current Windows user (removes inherited group/user permissions)
-icacls .\data\.credentials.key /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
-icacls .\data\.secret_key /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
+icacls .\data\.credentials.key /inheritance:r /grant:r "$($env:USERDOMAIN)\$($env:USERNAME):(R,W)"
+icacls .\data\.secret_key /inheritance:r /grant:r "$($env:USERDOMAIN)\$($env:USERNAME):(R,W)"
 ```
 
 ### Key Backup, Rotation & Recovery
@@ -78,13 +78,14 @@ icacls .\data\.secret_key /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
 
 ## 5. Dependency & AI Model Licensing Audit
 
-Before public distribution, review upstream licenses (verified against installed package metadata):
+See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for full upstream attribution notices. Key licenses verified against installed package metadata:
 
 | Component | Version | License | Redistribution Notes |
 | --- | --- | --- | --- |
-| `ultralytics` & `yolov8s.pt` | `8.4.265` | **AGPL-3.0** | Copyleft; public network/binary distribution requires AGPL-3.0 compliance or an Ultralytics Enterprise license. (`yolov8s.pt` was present in initial commit `c5c3513`; `*.pt` is in `.gitignore` for future models.) |
+| `ultralytics` & `yolov8s.pt` | `8.4.265` | **AGPL-3.0** | Strong copyleft; public network/source redistribution requires AGPL-3.0 compliance or an Ultralytics Enterprise license. (`yolov8s.pt` is untracked from Git `HEAD` and downloaded locally; verify via `YOLO_MODEL_SHA256`.) |
 | `flask`, `python-dotenv`, `psutil`, `numpy` | Core | BSD-3-Clause | Permissive |
-| `opencv-python`, `torch`, `cryptography` | Core | Apache-2.0 (dual BSD/LLVM) | Permissive |
-| `flask-cors`, `Pillow`, React 19, Vite 6, TS 5.8, Lucide | Core | MIT / MIT-CMU | Permissive |
+| `opencv-python`, `torch`, `cryptography` | Core | Apache-2.0 / BSD | Permissive |
+| `flask-cors`, `Pillow`, React 19, Vite 6, TS 5.8 | Core | MIT / MIT-CMU | Permissive |
+| `lucide-react` | `0.487.0` | ISC | Permissive (retain copyright/permission notice) |
 | `waitress` | `3.0.2` | ZPL 2.1 | Permissive |
-| `IBM Plex Sans` & `IBM Plex Mono` (`@fontsource`) | `5.2.5` | SIL OFL 1.1 | Permissive font license |
+| `IBM Plex Sans` & `IBM Plex Mono` (`@fontsource`) | `5.3.x` | SIL OFL 1.1 | Permissive font license (Reserved Font Name: `IBM Plex`) |

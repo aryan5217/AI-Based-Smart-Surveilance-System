@@ -104,9 +104,9 @@ export function SystemHealthPage() {
             </div>
             <div className="kpi-tile">
               <span className="kpi-tile__label">Notifications delivered</span>
-              <span className="kpi-tile__value">{health.notifications.sent ?? 0}</span>
+              <span className="kpi-tile__value">{health.notifications?.sent ?? 0}</span>
               <span className="kpi-tile__sub">
-                {health.notifications.queued ?? 0} queued, {health.notifications.dropped ?? 0} dropped
+                {health.notifications?.queued ?? 0} queued, {health.notifications?.dropped ?? 0} dropped
               </span>
             </div>
           </section>

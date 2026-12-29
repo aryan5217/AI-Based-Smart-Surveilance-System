@@ -454,7 +454,7 @@ export function DemoModePage() {
                 controls
                 muted
                 preload="metadata"
-                poster={data?.cameras.find((c) => c.name === activeClip.camera_name)?.stream_url}
+                poster="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 640 360'%3E%3Crect width='640' height='360' fill='%2316181d'/%3E%3Ctext x='50%25' y='50%25' fill='%239aa3b2' font-family='monospace' font-size='16' text-anchor='middle' dominant-baseline='middle'%3ESIMULATED DEMO RECORDING%3C/text%3E%3C/svg%3E"
                 src={activeClip.video_url}
               />
             </div>

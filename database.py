@@ -1152,6 +1152,25 @@ def delete_footage_batch(footage_ids: list[int]) -> int:
         return cur.rowcount
 
 
+def get_scoped_footage_stats(allowed_cameras: list[str]) -> tuple[int, int]:
+    """Return exact (file_count, total_kb) for a viewer's allowed cameras without row caps."""
+    if not allowed_cameras:
+        return 0, 0
+    allowed_json = json.dumps([str(c) for c in allowed_cameras])
+    with db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(SUM(size_kb), 0) AS total_kb
+            FROM footage
+            WHERE camera_name IN (SELECT value FROM json_each(?))
+            """,
+            (allowed_json,),
+        ).fetchone()
+    if not row:
+        return 0, 0
+    return int(row["cnt"] or 0), int(row["total_kb"] or 0)
+
+
 def viewer_can_access_footage_file(filename: str, allowed_cameras: list[str]) -> bool:
     """Direct indexed RBAC check for /footage/<filename> with no 500-row cap."""
     clean_base = os.path.basename(str(filename or "").strip())
@@ -1188,7 +1207,7 @@ def sync_configured_cameras(cameras_cfg: list[dict[str, Any]]) -> None:
                 continue
             raw_source = str(cam.get("id", "0"))
             cam_type = str(cam.get("type", "webcam"))
-            if cam_type.strip().lower() == "rtsp":
+            if cam_type.strip().lower() == "rtsp" or "://" in raw_source:
                 try:
                     raw_source, cam_type = validate_camera_source(
                         raw_source, "rtsp", resolve_dns=False
@@ -1393,7 +1412,7 @@ def upsert_camera_config(
     only_create: bool = False,
     preserve_existing_source: bool = False,
 ) -> dict[str, Any]:
-    return _p4.upsert_camera_config(
+    result = _p4.upsert_camera_config(
         db_connection,
         name=name,
         source=source,
@@ -1404,10 +1423,16 @@ def upsert_camera_config(
         only_create=only_create,
         preserve_existing_source=preserve_existing_source,
     )
+    if existing_name and existing_name != result.get("name"):
+        mark_user_sessions_revoked()
+    return result
 
 
 def delete_camera_config(name: str) -> bool:
-    return _p4.delete_camera_config(db_connection, name)
+    deleted = _p4.delete_camera_config(db_connection, name)
+    if deleted:
+        mark_user_sessions_revoked()
+    return deleted
 
 
 def list_zones(
@@ -1512,10 +1537,10 @@ def record_notification_log(
     )
 
 
-def rotate_camera_credentials(new_key: str) -> int:
+def rotate_camera_credentials(new_key: str, *, persist_key_file: bool = False) -> int:
     from sentinel.crypto import rotate_camera_credentials as _rotate
 
-    return _rotate(db_connection, new_key)
+    return _rotate(db_connection, new_key, persist_key_file=persist_key_file)
 
 
 def get_notification_logs(limit: int = 50) -> list[dict[str, Any]]:

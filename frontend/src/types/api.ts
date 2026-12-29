@@ -363,7 +363,7 @@ export interface SystemHealth {
     items: CameraItem[];
   };
   models: ModelCapabilities;
-  notifications: {
+  notifications?: {
     queued?: number;
     sent?: number;
     dropped?: number;
@@ -445,7 +445,7 @@ export interface LiveCameraStatusEvent {
 
 export interface LiveHealthEvent {
   engine_status: string;
-  fps: number;
-  ai_fps: number;
-  cameras_online: number;
+  fps?: number;
+  ai_fps?: number;
+  cameras_online?: number;
 }
